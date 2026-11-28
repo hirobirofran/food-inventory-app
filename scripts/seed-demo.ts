@@ -26,8 +26,8 @@ async function main() {
 
   const spreadsheetId = check.demoSheetId;
 
-  // 鍵は渡さない。手元の ADC（gcloud auth application-default login で作る
-  // ログイン情報）を使うので、SA の鍵のファイルを PC に置かずに済む。
+  // 鍵は渡さない。手元の ADC（docs/SETUP.md の 8 章のログインで作るログイン情報）を
+  // 使うので、SA の鍵のファイルを PC に置かずに済む。
   const auth = new googleAuth.GoogleAuth({
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });

@@ -377,7 +377,7 @@ GCP 側では、トークンの `sub` をそのまま SA を借りる相手の�
 | `GITHUB_REPO` | このリポジトリ（`<オーナー>/<リポジトリ名>`。大文字と小文字も、GitHub の表記どおりに書く。違うと、スクリプトが最初に止まって正しい表記を出す） |
 | `TF_STATE_BUCKET` | state を置くバケットの名前（Cloud Storage 全体で一意。ほかの人がすでに使っている名前は使えない） |
 | `LOG_BUCKET` | Actions のログを置くバケットの名前（同上） |
-| `APP_SA_EMAIL` | アプリが使う今のサービスアカウントのメールアドレス（`GOOGLE_SERVICE_ACCOUNT_EMAIL` と同じ値） |
+| `APP_SA_EMAIL` | アプリが使う今のサービスアカウントのメールアドレス（2-6 で入れた Vercel の環境変数 `GOOGLE_SERVICE_ACCOUNT_EMAIL` と同じ値。見る場所は 6-4） |
 | `VERCEL_TEAM_SLUG` | Vercel のチームの slug（ダッシュボードの URL に出る名前） |
 | `VERCEL_TEAM_ID` | Vercel のチーム ID（チームの Settings → General の「Team ID」。取り出し方は 6-4） |
 | `VERCEL_PROD_PROJECT` | Vercel の本番プロジェクトの名前 |

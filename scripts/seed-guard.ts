@@ -33,7 +33,7 @@ export function checkSeedTarget(demoSheetId: string | undefined, prodSheetId: st
     if (!SPREADSHEET_ID_SHAPE.test(value)) {
       return fail(
         `${name} does not look like a spreadsheet ID.`,
-        'Set only the ID part of the spreadsheet URL (the part after /spreadsheets/d/).',
+        'Set only the ID part of the spreadsheet URL (the part between /spreadsheets/d/ and the next slash).',
       );
     }
   }

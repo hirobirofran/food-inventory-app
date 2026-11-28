@@ -1,7 +1,7 @@
 export type SeedTargetCheck = { ok: true; demoSheetId: string } | { ok: false; messages: string[] };
 
-// Sheets API の文書が URL から ID を取り出すときに示している文字の範囲
-// （英数字・`-`・`_`）に合わせる。
+// 本物の ID を止めないよう、ID に使われる文字は Sheets API の文書の説明に合わせる。
+// https://developers.google.com/workspace/sheets/api/guides/concepts#spreadsheet-id
 const SPREADSHEET_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
 
 // 止める分岐ごとに違うのはメッセージだけなので、返す形はここ 1 か所で決める。

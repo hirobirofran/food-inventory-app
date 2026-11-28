@@ -22,7 +22,7 @@ updated: 2026-11-28
 手元の環境（ローカル）を使うのは次の 3 つだけ。画面は動かさない。
 
 - コードを直し、push の前にテスト・型チェック・lint（`npm test`・`npx tsc --noEmit`・`npm run lint`。5 章）を通す。同じ 3 つは PR の CI でも走る
-- デモのシートを `npm run seed:demo` で入れ直す。このとき、先に下の「seed の前のログイン」を済ませ、`.env.local` にデモと本番のシート ID を書く。サービスアカウントの鍵は要らない
+- デモのシートを `npm run seed:demo` で入れ直す。このとき `.env.local` にデモと本番のシート ID を書く。サービスアカウントの鍵は要らない。手順は下の「デモのシートを入れ直す（seed）」
 - Terraform を GitHub Actions から動かすための土台を、初回に 1 回だけ `infra/bootstrap/bootstrap.sh` で作る（6 章）。このスクリプトに渡す変数も `.env.local` に書ける
 
 `.env.local` にログイン用の値は書かない。
@@ -40,32 +40,37 @@ npm install
 
 ローカル（`npm run dev`）では Google ログインを使えないので、http://localhost:3000 を開いてもアプリの画面は使えない。Google に登録するログイン後の戻り先の URL（3-2）に localhost を入れておらず、ログインを省く仕組みも無いため。画面の動きは、PR を作ると Vercel が作るデモ用プレビューで確かめる（4 章「PR の確認手順」）。
 
-### seed の前のログイン
+### デモのシートを入れ直す（seed）
 
-seed は、サービスアカウントの鍵を使わない。代わりに、手元の PC に保存した Google のログイン情報（ADC。Application Default Credentials）で、アプリのサービスアカウントの権限を借りて動く。
+seed（`npm run seed:demo`）は、デモのシートの中身を消して、決まったデモ用のデータを書き直すスクリプト。サービスアカウントの鍵は使わない。代わりに、手元の PC に保存する Google のログイン情報（ADC。Application Default Credentials。Google のライブラリが自動で探して使うログイン情報）で、アプリのサービスアカウントの権限を借りて動く。
+
+初めて環境を作るときは、2 章・6 章・7 章が済んでから行う。
 
 前提:
 
 - Google Cloud CLI（`gcloud`）が入っている
-- 自分の Google アカウントに、アプリのサービスアカウントを借りる許可が付いている。この許可は Terraform が付ける（6 章・7 章の「Terraform が管理する物」）
+- 自分の Google アカウントが、6-2 の `OWNER_EMAIL` に書いたアカウントである。アプリのサービスアカウントを借りる許可は、このアカウントにだけ Terraform が付ける（7-5）
 - デモのスプレッドシートが、アプリのサービスアカウントに編集権限で共有されている（2-4）
+- 環境変数 `GOOGLE_APPLICATION_CREDENTIALS` が設定されていない（`.env.local` にも書かない）。設定されていると、下のログインより、そちらのファイルが使われる
 
-手順（ターミナルで、自分の PC から実行する）:
+手順（ターミナルで、リポジトリ直下から実行する）:
 
-```bash
-# <アプリのSAのメール> は、アプリのサービスアカウントのメールアドレスに置き換える
-gcloud auth application-default login --impersonate-service-account=<アプリのSAのメール>
-```
+1. `.env.local` に、デモのシートの ID（`DEMO_SHEET_ID`）と、本番のシートの ID（`GOOGLE_SPREADSHEET_ID`）を書く（書き方は `.env.local.example`）。本番の ID を書くのは、書き込む先が本番でないことを seed が確かめるため。確かめられないとき（2 つが同じ、本番の ID が無い、値が ID の形でない（URL のままなど））は、seed は Sheets を呼ぶ前に止まる
+2. 次のコマンドでログインする。`<アプリのSAのメール>` は、アプリのサービスアカウントのメールアドレス（6-4 の表の `APP_SA_EMAIL` と同じ値。見る場所もその表にある）に置き換える
 
-ブラウザが開くので、借りる許可が付いている自分の Google アカウントでログインし、求められる許可を承認する。
+   ```bash
+   gcloud auth application-default login --impersonate-service-account=<アプリのSAのメール>
+   ```
 
-注意: このログイン情報が PC にある間、この PC で ADC を使うプログラムは、すべてアプリのサービスアカウントとして動く。seed が終わったら、次のコマンドで消す。
+   ブラウザが開くので、`OWNER_EMAIL` のアカウントでログインし、求められる許可を承認する
+3. `npm run seed:demo` を実行する。認証のエラーで止まったときは、前提の 2 つ目（ログインしたアカウント）と、手順 2 の SA のメールを見直す
+4. 終わったら、次のコマンドでログイン情報を消す
 
-```bash
-gcloud auth application-default revoke
-```
+   ```bash
+   gcloud auth application-default revoke
+   ```
 
-`.env.local` には、デモのシートの ID（`DEMO_SHEET_ID`）と、本番のシートの ID（`GOOGLE_SPREADSHEET_ID`）を書く。本番の ID を書くのは、書き込む先が本番でないことを seed が確かめるため。2 つが同じ、または本番の ID が無いと、seed は Sheets を呼ぶ前に止まる。
+注意: このログイン情報が PC にある間、この PC で ADC を使うプログラムは、すべてアプリのサービスアカウントとして動く（本番のシートも書ける）。ログイン情報のファイルには、自分のアカウントのログイン情報も入っている。そのため、seed が終わったら手順 4 で消す。ほかの用途で ADC を使っていた場合は、手順 2 で上書きされているので、消した後に作り直す。
 
 ---
 
@@ -141,7 +146,7 @@ gcloud auth application-default revoke
 - 最初から Production と Preview の両方にチェックを入れて保存すると、Production 用と Preview 用の 2 行に分かれる（2026-10-25 に確かめた）。値を変えるとき（3-6 など）に 2 行とも直すことになるので、手順 5 と 8 のように 1 行にまとめる
 - Config の値を画面で見るときは、Vercel が本人確認（認証コードかパスキー）を求める
 - 変数は新しいデプロイにしか効かない。反映（Redeploy）は、ログインの変数も入れた後に 3-4 でまとめて行う
-- `.env.local` を作るのは、デモのシートを入れ直す `npm run seed:demo` と、6 章のスクリプトを使うときだけ。書く変数は `.env.local.example` にある。seed に要るのはデモと本番のシート ID だけで、2-6 の表のサービスアカウントの変数は seed では読まない
+- `.env.local` を作るのは、デモのシートを入れ直す `npm run seed:demo` と、6 章のスクリプトを使うときだけ。書く変数は `.env.local.example` にある。seed に要るのはデモと本番のシート ID だけで、2-6 の表のサービスアカウントの変数は seed では読まない（手順は 1 章の「デモのシートを入れ直す（seed）」）
 
 ---
 

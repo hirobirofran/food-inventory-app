@@ -1,5 +1,9 @@
 export type SeedTargetCheck = { ok: true; demoSheetId: string } | { ok: false; messages: string[] };
 
+// Sheets API の文書が URL から ID を取り出すときに示している文字の範囲
+// （英数字・`-`・`_`）に合わせる。
+const SPREADSHEET_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
+
 // seed は消してから書き直すので、向き先を取り違えると本番のデータが消える。
 // Sheets の API を呼ぶ前に、副作用なしで判定できるよう関数に切り出している。
 export function checkSeedTarget(demoSheetId: string | undefined, prodSheetId: string | undefined): SeedTargetCheck {
@@ -22,6 +26,22 @@ export function checkSeedTarget(demoSheetId: string | undefined, prodSheetId: st
         'It is needed only to confirm that DEMO_SHEET_ID is not the production spreadsheet.',
       ],
     };
+  }
+  // プレースホルダや URL が残っていても空ではないので、同じかどうかの比較を通ってしまう。
+  // ID として使えない値は、比べる前に止める。
+  for (const [name, value] of [
+    ['DEMO_SHEET_ID', demoSheetId],
+    ['GOOGLE_SPREADSHEET_ID', prodSheetId],
+  ] as const) {
+    if (!SPREADSHEET_ID_SHAPE.test(value)) {
+      return {
+        ok: false,
+        messages: [
+          `${name} does not look like a spreadsheet ID.`,
+          'Set only the ID part of the spreadsheet URL (the part after /spreadsheets/d/).',
+        ],
+      };
+    }
   }
   if (demoSheetId === prodSheetId) {
     return {

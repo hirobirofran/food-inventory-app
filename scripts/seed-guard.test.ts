@@ -11,26 +11,23 @@ describe('checkSeedTarget', () => {
     expect(result.ok).toBe(false);
   });
 
-  it('本番の ID が無ければ止める（比べる相手が無いと確認が働かない）', () => {
-    expect(checkSeedTarget('demo-id', undefined).ok).toBe(false);
-    expect(checkSeedTarget('demo-id', '').ok).toBe(false);
+  // デモと本番のどちらの位置に入っても止まるべき値。本番の ID が無いと比べる相手が無く、
+  // 確認が働かない。プレースホルダや URL は空でないので同じかどうかの比較を通ってしまうため、
+  // ID の形でも止まることを確かめる。
+  const notIds = [
+    undefined,
+    '',
+    '（スプレッドシートIDをここに）',
+    'https://docs.google.com/spreadsheets/d/some-id/edit',
+    'some id',
+  ];
+
+  it.each(notIds)('デモの ID が %j なら止める', (value) => {
+    expect(checkSeedTarget(value, 'prod-id').ok).toBe(false);
   });
 
-  it('デモの ID が無ければ止める', () => {
-    expect(checkSeedTarget(undefined, 'prod-id').ok).toBe(false);
-    expect(checkSeedTarget('', 'prod-id').ok).toBe(false);
-  });
-
-  it('本番の ID がスプレッドシート ID の形でなければ止める（プレースホルダや URL は空でないので比較を通ってしまう）', () => {
-    expect(checkSeedTarget('demo-id', '（スプレッドシートIDをここに）').ok).toBe(false);
-    expect(checkSeedTarget('demo-id', 'https://docs.google.com/spreadsheets/d/prod-id/edit').ok).toBe(false);
-    expect(checkSeedTarget('demo-id', 'prod id').ok).toBe(false);
-  });
-
-  it('デモの ID がスプレッドシート ID の形でなければ止める', () => {
-    expect(checkSeedTarget('（スプレッドシートIDをここに）', 'prod-id').ok).toBe(false);
-    expect(checkSeedTarget('https://docs.google.com/spreadsheets/d/demo-id/edit', 'prod-id').ok).toBe(false);
-    expect(checkSeedTarget('demo id', 'prod-id').ok).toBe(false);
+  it.each(notIds)('本番の ID が %j なら止める', (value) => {
+    expect(checkSeedTarget('demo-id', value).ok).toBe(false);
   });
 
   it('止めるときは理由のメッセージを返す', () => {

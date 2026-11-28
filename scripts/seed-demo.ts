@@ -69,6 +69,6 @@ async function main() {
 main().catch((err) => {
   console.error(err);
   // ADC が無い・種類が違うときは、ライブラリのエラーだけでは直し方が分からない
-  console.error('If this is an authentication error, see "デモのシートを入れ直す（seed）" in docs/SETUP.md.');
+  console.error('If this is an authentication error, see chapter 8 of docs/SETUP.md.');
   process.exit(1);
 });

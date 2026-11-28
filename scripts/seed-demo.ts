@@ -1,5 +1,6 @@
 import { sheets as sheetsApi, auth as googleAuth } from '@googleapis/sheets';
 import { demoFoods } from './demoData';
+import { checkSeedTarget } from './seed-guard';
 
 const SHEET_NAME = 'inventory';
 const HEADER = ['id', 'name', 'category', 'quantity', 'unit', 'expiryDate', 'storageLocation', 'minQuantity', 'note'];
@@ -16,28 +17,18 @@ function offsetToDate(offsetDays: number | null): string {
 }
 
 async function main() {
-  const email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
-  const privateKey = process.env.GOOGLE_PRIVATE_KEY?.replace(/\\n/g, '\n');
-  const spreadsheetId = process.env.DEMO_SHEET_ID;
-  const prodSheetId = process.env.GOOGLE_SPREADSHEET_ID;
-
-  if (!email || !privateKey) {
-    console.error('Missing GOOGLE_SERVICE_ACCOUNT_EMAIL / GOOGLE_PRIVATE_KEY in .env.local');
-    process.exit(1);
-  }
-  if (!spreadsheetId) {
-    console.error('Missing DEMO_SHEET_ID in .env.local');
-    console.error('Set DEMO_SHEET_ID to the demo spreadsheet ID (must be different from GOOGLE_SPREADSHEET_ID).');
-    process.exit(1);
-  }
-  if (spreadsheetId === prodSheetId) {
-    console.error('Refusing to seed: DEMO_SHEET_ID matches GOOGLE_SPREADSHEET_ID.');
-    console.error('This script only writes to the demo spreadsheet. Aborting to avoid overwriting production.');
+  // 最初の API 呼び出しがシートを消すので、確認はその前に済ませる（理由は seed-guard.ts）
+  const check = checkSeedTarget(process.env.DEMO_SHEET_ID, process.env.GOOGLE_SPREADSHEET_ID);
+  if (!check.ok) {
+    for (const message of check.messages) console.error(message);
     process.exit(1);
   }
 
+  const spreadsheetId = check.demoSheetId;
+
+  // 鍵は渡さない。手元の ADC（docs/SETUP.md の 8 章のログインで作るログイン情報）を
+  // 使うので、SA の鍵のファイルを PC に置かずに済む。
   const auth = new googleAuth.GoogleAuth({
-    credentials: { client_email: email, private_key: privateKey },
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
   const sheets = sheetsApi({ version: 'v4', auth });
@@ -77,5 +68,7 @@ async function main() {
 
 main().catch((err) => {
   console.error(err);
+  // ADC が無い・種類が違うときは、ライブラリのエラーだけでは直し方が分からない
+  console.error('If this is an authentication error, see chapter 8 of docs/SETUP.md.');
   process.exit(1);
 });

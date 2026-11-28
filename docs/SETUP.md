@@ -22,8 +22,8 @@ updated: 2026-11-28
 手元の環境（ローカル）を使うのは次の 3 つだけ。画面は動かさない。
 
 - コードを直し、push の前にテスト・型チェック・lint（`npm test`・`npx tsc --noEmit`・`npm run lint`。5 章）を通す。同じ 3 つは PR の CI でも走る
-- デモのシートを `npm run seed:demo` で入れ直す。このとき `.env.local` を作り、シート用の 4 つの変数を書く（2-6）
-- Terraform を GitHub Actions から動かすための土台を、初回に 1 回だけ `infra/bootstrap/bootstrap.sh` で作る（6 章）。このスクリプトに渡す変数も `.env.local` に書ける
+- デモのシートを `npm run seed:demo` で入れ直す（8 章）
+- Terraform を GitHub Actions から動かすための土台を、初回に 1 回だけ `infra/bootstrap/bootstrap.sh` で作る（6 章）。このスクリプトに渡す変数は `.env.local` に書ける
 
 `.env.local` にログイン用の値は書かない。
 
@@ -114,7 +114,7 @@ npm install
 - 最初から Production と Preview の両方にチェックを入れて保存すると、Production 用と Preview 用の 2 行に分かれる（2026-10-25 に確かめた）。値を変えるとき（3-6 など）に 2 行とも直すことになるので、手順 5 と 8 のように 1 行にまとめる
 - Config の値を画面で見るときは、Vercel が本人確認（認証コードかパスキー）を求める
 - 変数は新しいデプロイにしか効かない。反映（Redeploy）は、ログインの変数も入れた後に 3-4 でまとめて行う
-- `.env.local` を作るのは、デモのシートを入れ直す `npm run seed:demo` と、6 章のスクリプトを使うときだけ。書く変数は `.env.local.example` にある
+- `.env.local` を作るのは、デモのシートを入れ直す `npm run seed:demo`（8 章）と、6 章のスクリプトを使うときだけ。書く変数は `.env.local.example` にある
 
 ---
 
@@ -313,7 +313,7 @@ npx vitest    # 変更を監視して再実行
 
 GCP の設定を Terraform で管理し、GitHub Actions から動かすための土台を、`infra/bootstrap/bootstrap.sh` で作る。Terraform は state（管理している物の記録）を置く場所が無いと始められず、Actions が鍵を持たずに GCP に入る仕組み（Workload Identity Federation、以下 WIF）も先に要る。そのため、この 2 つは Terraform ではなく gcloud のスクリプトで作る。
 
-用語: SA はサービスアカウント（プログラムが使う Google Cloud のアカウント）。plan は Terraform が変更の予定を出す操作、apply はその変更を実際に反映する操作。seed は、デモのシートにデータを入れ直す `npm run seed:demo` のこと（1 章）。Environment は、GitHub Actions のジョブに通過の条件を付ける GitHub の仕組み。required reviewers は、その条件のうち「決めた人が承認するまでジョブを止める」もの。
+用語: SA はサービスアカウント（プログラムが使う Google Cloud のアカウント）。plan は Terraform が変更の予定を出す操作、apply はその変更を実際に反映する操作。seed は、デモのシートにデータを入れ直す `npm run seed:demo` のこと（8 章）。Environment は、GitHub Actions のジョブに通過の条件を付ける GitHub の仕組み。required reviewers は、その条件のうち「決めた人が承認するまでジョブを止める」もの。
 
 apply の流れ（ワークフローの動きは 7 章）: `infra/terraform/` か `terraform-apply.yml` を変える PR を main にマージすると、apply のジョブが動き出し、Environment `terraform-apply` の承認待ちで止まる。承認できる人が、Actions の画面でその実行を開き、「Review deployments」から `terraform-apply` を選んで「Approve and deploy」を押すと apply が進む。承認できるのは、このスクリプトを実行した人だけ。apply のワークフロー（`terraform-apply.yml`）のジョブには `environment: terraform-apply` と、大文字と小文字も同じに書く（名前が違うと、apply 用 SA を借りられない）。
 
@@ -377,7 +377,7 @@ GCP 側では、トークンの `sub` をそのまま SA を借りる相手の�
 | `GITHUB_REPO` | このリポジトリ（`<オーナー>/<リポジトリ名>`。大文字と小文字も、GitHub の表記どおりに書く。違うと、スクリプトが最初に止まって正しい表記を出す） |
 | `TF_STATE_BUCKET` | state を置くバケットの名前（Cloud Storage 全体で一意。ほかの人がすでに使っている名前は使えない） |
 | `LOG_BUCKET` | Actions のログを置くバケットの名前（同上） |
-| `APP_SA_EMAIL` | アプリが使う今のサービスアカウントのメールアドレス（`GOOGLE_SERVICE_ACCOUNT_EMAIL` と同じ値） |
+| `APP_SA_EMAIL` | アプリが使う今のサービスアカウントのメールアドレス（2-6 で入れた Vercel の環境変数 `GOOGLE_SERVICE_ACCOUNT_EMAIL` と同じ値。見る場所は 6-4） |
 | `VERCEL_TEAM_SLUG` | Vercel のチームの slug（ダッシュボードの URL に出る名前） |
 | `VERCEL_TEAM_ID` | Vercel のチーム ID（チームの Settings → General の「Team ID」。取り出し方は 6-4） |
 | `VERCEL_PROD_PROJECT` | Vercel の本番プロジェクトの名前 |
@@ -544,6 +544,39 @@ Vercel の相手には、デモプロジェクトの Preview を入れている�
 名前を変えたときは、新しい値を Secrets に入れ直す（変え方は 6-4）。Secrets を変えただけでは apply は動かない（いつ動くかは 7-1）。
 
 この WIF は、トークンの宛先（`aud`。トークンがどこ向けかを示す値）が、このプロバイダ専用の値のものだけを受け付ける。専用の値は、Cloud Console のプロバイダの詳細に出る。Vercel が既定で付ける宛先（`https://vercel.com/<チームの slug>`）のトークンは通らない。呼ぶ側（Vercel で動くアプリ）は、トークンを取るときに、この専用の値を宛先として渡す。宛先を渡して取ったトークンの発行元は、Vercel の設定によらずチームの発行元（`https://oidc.vercel.com/<チームの slug>`）になるので、この WIF もチームの発行元を受け付ける（[Vercel のドキュメント](https://vercel.com/docs/oidc/gcp#custom-audience)）。
+
+---
+
+## 8. デモのシートを入れ直す（seed）
+
+seed（`npm run seed:demo`）は、デモのシートの中身を消して、決まったデモ用のデータを書き直すスクリプト。サービスアカウントの鍵は使わない。代わりに、手元の PC に保存する Google のログイン情報（ADC。Application Default Credentials。Google のライブラリが自動で探して使うログイン情報）で、アプリのサービスアカウントの権限を借りて動く。
+
+前提:
+
+- Google Cloud CLI（`gcloud`）が入っている
+- 自分の Google アカウントが、6-2 の `OWNER_EMAIL` に書いたアカウントである。アプリのサービスアカウントを借りる許可は、このアカウントにだけ Terraform が付ける（7-5）
+- デモのスプレッドシートが、アプリのサービスアカウントに編集権限で共有されている（2-4）
+- 環境変数 `GOOGLE_APPLICATION_CREDENTIALS` が設定されていない（`.env.local` にも書かない）。設定されていると、下のログインより、そちらのファイルが使われる
+- 環境変数 `DEMO_SHEET_ID` と `GOOGLE_SPREADSHEET_ID` が、シェルに設定されていない。設定されていると、手順 1 で `.env.local` に書いた値より、そちらが使われる
+
+手順（ターミナルで、リポジトリ直下から実行する）:
+
+1. `.env.local` に、デモのシートの ID（`DEMO_SHEET_ID`）と、本番のシートの ID（`GOOGLE_SPREADSHEET_ID`）を書く（書き方は `.env.local.example`、ID の取り方は 2-4 の手順 5）。本番の ID を書くのは、書き込む先が本番でないことを seed が確かめるため。確かめられないときは、seed は Sheets を呼ぶ前に、理由を表示して止まる
+2. 次のコマンドでログインする。`<アプリのSAのメール>` は、アプリのサービスアカウントのメールアドレス（6-4 の表の `APP_SA_EMAIL` と同じ値。見る場所もその表にある）に置き換える
+
+   ```bash
+   gcloud auth application-default login --impersonate-service-account=<アプリのSAのメール>
+   ```
+
+   ブラウザが開くので、`OWNER_EMAIL` のアカウントでログインし、求められる許可を承認する
+3. `npm run seed:demo` を実行する。認証のエラーで止まったときは、前提の 2 つ目（ログインしたアカウント）と、手順 2 の SA のメールを見直す
+4. 終わったら、次のコマンドでログイン情報を消す
+
+   ```bash
+   gcloud auth application-default revoke
+   ```
+
+注意: このログイン情報が PC にある間、この PC で ADC を使うプログラムは、すべてアプリのサービスアカウントとして動く（本番のシートも書ける）。ログイン情報のファイルには、自分のアカウントのログイン情報も入っている。そのため、seed が終わったら手順 4 で消す。ほかの用途で ADC を使っていた場合は、手順 2 で上書きされているので、消した後に作り直す。
 
 ---
 

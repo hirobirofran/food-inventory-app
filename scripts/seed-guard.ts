@@ -17,7 +17,7 @@ export function checkSeedTarget(demoSheetId: string | undefined, prodSheetId: st
     };
   }
   // 比べる相手が無いと、デモの ID に本番の ID を入れても気づけない。
-  // 認証が鍵から ADC に変わると seed に必須の変数が減り、本番の ID を書かないままになりやすい。
+  // seed はデモの ID のほかに変数を読まないので、本番の ID は書き忘れやすい。
   if (!prodSheetId) {
     return {
       ok: false,

@@ -17,7 +17,7 @@ function offsetToDate(offsetDays: number | null): string {
 }
 
 async function main() {
-  // Sheets の API を呼ぶ前に、向き先が本番でないことを確かめる
+  // 最初の API 呼び出しがシートを消すので、確認はその前に済ませる（理由は seed-guard.ts）
   const check = checkSeedTarget(process.env.DEMO_SHEET_ID, process.env.GOOGLE_SPREADSHEET_ID);
   if (!check.ok) {
     for (const message of check.messages) console.error(message);
@@ -69,6 +69,6 @@ async function main() {
 main().catch((err) => {
   console.error(err);
   // ADC が無い・種類が違うときは、ライブラリのエラーだけでは直し方が分からない
-  console.error('If this is an authentication error, see the seed login steps in docs/SETUP.md.');
+  console.error('If this is an authentication error, see "デモのシートを入れ直す（seed）" in docs/SETUP.md.');
   process.exit(1);
 });

@@ -4,7 +4,7 @@ export type ExistingEnv = {
   id: string;
   key: string;
   type: string;
-  visibility?: string;
+  visibility?: string | null;
   target: readonly string[];
   gitBranch?: string;
   customEnvironmentIds?: readonly string[];
@@ -23,9 +23,11 @@ export type Decision =
 // 文書は Config を「type が encrypted か plain で、visibility が config」とする
 // （https://vercel.com/docs/environment-variables/sensitive-environment-variables）。
 // このスクリプトが入れるのは encrypted の Config だけなので、plain の Config も、入れる形と違う物として扱う。
-// visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く
+// visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く。
+// 項目を省かずに null で返す行も、項目なしと同じに扱う（diffUntouched の ?? null と同じ扱い）。
+// 分けると、値を読める Config が、何度動かしても食い違いのままになるため
 export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): boolean {
-  return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
+  return e.type === 'encrypted' && (e.visibility == null || e.visibility === 'config');
 }
 
 // 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
@@ -92,6 +94,17 @@ export function diffUntouched(
   return [...changed];
 }
 
+// 本番とデモに同じ名前が書かれていると、デモ用の書き込み（Preview を含む）が本番に入り、本番の Preview に残る。
+// 書いた後では戻せないので、Vercel を読む前に、名前の比べだけで止める（scripts/seed-guard.ts と同じ考え方）。
+// 防げるのは、同じ名前を 2 か所に書いた場合だけ。2 つを入れ替えて書いた場合は、この比べでは見つからない。
+// スクリプトから、どちらが本番かを確かめられる確かな目印が無いため
+export function checkProjectsDiffer(prod: string, demo: string): { ok: true } | { ok: false; reason: string } {
+  if (prod === demo) {
+    return { ok: false, reason: 'VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が同じです。本番とデモの取り違えを防ぐため、何も読まずに止めます。' };
+  }
+  return { ok: true };
+}
+
 // 既定を「確かめるだけ」にするのは、引数の打ち間違いや、npm run で -- を忘れた（npm が引数を渡さない）ときに、
 // 前の状態を記録する前に書き込んでしまわないため。知らない引数で止まるのも、同じ理由
 export function parseArgs(args: readonly string[]): { ok: true; apply: boolean } | { ok: false } {
@@ -99,6 +112,13 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
   if (args.length === 1 && args[0] === '--apply') return { ok: true, apply: true };
   return { ok: false };
 }
+
+// 変数の ID は、値を復号して読む呼び出しの API のパス（外のコマンドの引数）に載る。
+// macOS と Linux では引数の形の確かめ（vercel-env-wif.ts の quote）を通らないので、ここで確かめる。
+// 文書は ID を「string」とだけ書き、形を決めていない
+// （https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
+// そのため、URL の 1 区切りに現れる形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ
+const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
 
 // 一覧の API の返事を、判断に使う形にそろえる。返事の形は
 // https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
@@ -117,12 +137,16 @@ export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | 
   if (b.pagination?.next != null) {
     return { ok: false, reason: 'Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。' };
   }
-  const envs = (b.envs as Record<string, unknown>[]).map(
+  const rows = b.envs as Record<string, unknown>[];
+  if (rows.some((e) => typeof e.id !== 'string' || !ENV_ID_SHAPE.test(e.id))) {
+    return { ok: false, reason: 'Vercel の変数の一覧に、想定と違う形の ID があります。確かめきれないので止めます。' };
+  }
+  const envs = rows.map(
     (e): ExistingEnv => ({
       id: e.id as string,
       key: e.key as string,
       type: e.type as string,
-      visibility: e.visibility as string | undefined,
+      visibility: e.visibility as string | null | undefined,
       // 文書は target を「配列か、production などの文字列」とする。文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
       target: typeof e.target === 'string' ? [e.target] : ((e.target as string[] | undefined) ?? []),
       gitBranch: e.gitBranch as string | undefined,

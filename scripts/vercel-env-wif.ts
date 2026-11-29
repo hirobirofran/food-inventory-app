@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  checkProjectsDiffer,
   createFailures,
   diffUntouched,
   isOwnConfigShape,
@@ -17,7 +18,7 @@ import {
 
 // Vercel のアプリが鍵なしで GCP の権限を借りる（WIF）ための 3 つの値を、2 つのプロジェクトに入れる。
 // 入れる先を人の手で選ぶと、入れ忘れや取り違えが起きる（#77）ので、先をここで決めて機械的に入れる。
-// 使い方は docs/SETUP.md の 9 章。引数が無ければ、読み取りと判断だけを行い、書き込まない。書き込むのは --apply のときだけ。
+// 使い方は docs/SETUP.md の 9 章。
 
 // プールとプロバイダの ID は Terraform（infra/terraform/vercel_wif.tf）が決める。
 // 実物とずれたまま入れないよう、書き込みの前に gcloud で存在を確かめる
@@ -28,7 +29,8 @@ const PROVIDER_ID = 'vercel';
 // Windows では .cmd を呼ぶためにシェル経由で起動する。引数を文字列に連結するため、通る形をここで限る
 const NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-// 引数はスクリプトが組み立てた物と、上の形を通った識別子だけ。環境で決まるパス（一時フォルダ）は載せない（post を参照）
+// 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った変数の ID（readEnvList で形を確かめる）だけ。
+// 環境で決まるパス（一時フォルダ）は載せない（post を参照）
 const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()\\ ]+$/;
 
 // 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
@@ -56,10 +58,11 @@ function die(...lines: string[]): never {
 }
 
 // 識別子は、プロジェクト名やチームの slug のように画面に残したくない物なので、外のコマンドのエラーに混ざっても伏せる。
-// 伏せるのは表示の出口（末尾の catch）でまとめて行う。止める所ごとにかけると、新しく足した所で付け忘れても気づけないため
+// 伏せるのは表示の出口（末尾の catch）でまとめて行う。止める所ごとにかけると、新しく足した所で付け忘れても気づけないため。
+// 長い順に置き換える。短い識別子が長い識別子の一部だと、短いほうを先に置き換えたとき、長いほうの残りが画面に出るため
 const secretsToHide: string[] = [];
 function redact(text: string): string {
-  return secretsToHide.reduce((t, s) => (s ? t.split(s).join('***') : t), text);
+  return [...secretsToHide].sort((a, b) => b.length - a.length).reduce((t, s) => (s ? t.split(s).join('***') : t), text);
 }
 
 function quote(arg: string): string {
@@ -104,6 +107,8 @@ function loadIdentifiers() {
   if (bad.length > 0) {
     die('次の環境変数が、識別子の形ではありません（プレースホルダが残っていないか確かめてください）。', ...bad.map((n) => `  ${n}`));
   }
+  const differ = checkProjectsDiffer(get('VERCEL_PROD_PROJECT'), get('VERCEL_DEMO_PROJECT'));
+  if (!differ.ok) die(differ.reason);
   return {
     gcpProjectId: get('GCP_PROJECT_ID'),
     slug: get('VERCEL_TEAM_SLUG'),
@@ -118,9 +123,15 @@ function gcloudValue(args: string[], failure: string): string {
   return r.stdout.trim();
 }
 
-function vercelJson(slug: string, path: string, extra: string[] = [], opts: { cwd?: string } = {}): unknown {
-  const r = run('vercel', ['api', path, '--scope', slug, ...extra], opts);
-  if (!r.ok) die('Vercel の API の呼び出しに失敗しました。', pickErrorLine(r.stderr));
+// failure は、どの呼び出しで止まったかを見分けるための文。既定は、どれとも言えないときの文
+function vercelJson(
+  slug: string,
+  path: string,
+  extra: string[] = [],
+  opts: { cwd?: string; failure?: string } = {},
+): unknown {
+  const r = run('vercel', ['api', path, '--scope', slug, ...extra], { cwd: opts.cwd });
+  if (!r.ok) die(opts.failure ?? 'Vercel の API の呼び出しに失敗しました。', pickErrorLine(r.stderr));
   try {
     return JSON.parse(r.stdout);
   } catch {
@@ -132,11 +143,14 @@ function vercelJson(slug: string, path: string, extra: string[] = [], opts: { cw
 // 全件を復号しないのは、今回の判断に要らない Secret 以外の値まで読み出さないため。
 // 入れる形でない物は、判断が値を見ずに食い違いにするので、復号しない
 function readExisting(slug: string, project: string, ownKeys: readonly string[]): ExistingEnv[] {
-  const list = readEnvList(vercelJson(slug, `/v10/projects/${project}/env`));
+  const list = readEnvList(vercelJson(slug, `/v10/projects/${project}/env`, [], { failure: 'Vercel から変数の一覧を読めませんでした。' }));
   if (!list.ok) die(list.reason);
   return list.envs.map((e): ExistingEnv => {
     if (!ownKeys.includes(e.key) || !isOwnConfigShape(e)) return e;
-    const one = vercelJson(slug, `/v1/projects/${project}/env/${e.id}`) as { value?: unknown };
+    // 復号だけが断られたときは、一覧の読み取りの失敗と別の文で止める。直す所（値を読む権限か、一覧か）が違うため
+    const one = vercelJson(slug, `/v1/projects/${project}/env/${e.id}`, [], {
+      failure: `${e.key} の値を、Vercel から復号して読めませんでした（変数の一覧は読めています）。`,
+    }) as { value?: unknown };
     return { ...e, value: typeof one.value === 'string' ? one.value : undefined };
   });
 }
@@ -178,13 +192,22 @@ function post(slug: string, project: string, wanted: WantedEnv[]) {
     // 断られても、黙って無視されて Secret で入っても、デモの書き込みか読み戻しで止まり、本番には書かない
     const body = wanted.map((w) => ({ key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target }));
     writeFileSync(join(dir, fileName), JSON.stringify(body), { mode: 0o600 });
-    const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', fileName], { cwd: dir });
+    const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', fileName], {
+      cwd: dir,
+      failure: 'Vercel への書き込みの呼び出しに失敗しました。',
+    });
     const failures = createFailures(result);
     if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
   } finally {
     // Windows では、vercel が終わった直後の 1 秒ほど、フォルダを消せない（作業のフォルダにしたため。
     // 2026-11-29 にこの PC で、--generate=curl の後に消すと EPERM になり、やり直すと消せた）。消せるまでやり直す
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    // それでも消せなかったときに投げると、本来の結果（書き込みの失敗の理由や、成功した後の読み戻し）が隠れる。
+    // 残った事だけを知らせて先へ進む。パスは OS のユーザー名を含むので出さない。中身は秘密でない 3 つの値
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      console.error('一時フォルダ（OS の一時フォルダの中の vercel-env- で始まるフォルダ）を消せませんでした。入れようとした変数の値（秘密ではない）が残っているので、手で消してください。');
+    }
   }
 }
 

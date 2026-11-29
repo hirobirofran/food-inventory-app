@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  checkProjectsDiffer,
   createFailures,
   diffUntouched,
   isOwnConfigShape,
@@ -100,6 +101,7 @@ describe('isOwnConfigShape', () => {
   it.each([
     ['encrypted の Config', { type: 'encrypted', visibility: 'config' }],
     ['visibility の項目が無い encrypted', { type: 'encrypted', visibility: undefined }],
+    ['visibility が null の encrypted', { type: 'encrypted', visibility: null }],
   ])('%s は、入れる形にする', (_name, e) => {
     expect(isOwnConfigShape(e)).toBe(true);
   });
@@ -165,6 +167,16 @@ describe('diffUntouched の比べる項目', () => {
   });
 });
 
+describe('checkProjectsDiffer', () => {
+  it('本番とデモの名前が違えば、通す', () => {
+    expect(checkProjectsDiffer('fake-prod', 'fake-demo')).toEqual({ ok: true });
+  });
+
+  it('本番とデモの名前が同じなら、止める', () => {
+    expect(checkProjectsDiffer('fake-same', 'fake-same').ok).toBe(false);
+  });
+});
+
 describe('parseArgs', () => {
   it('引数が無ければ、確かめるだけ', () => {
     expect(parseArgs([])).toEqual({ ok: true, apply: false });
@@ -205,6 +217,14 @@ describe('readEnvList', () => {
 
   it('読めない Production の変数があれば、止める', () => {
     expect(readEnvList({ envs: [raw], hiddenProductionEnvCount: 1 }).ok).toBe(false);
+  });
+
+  it.each([[''], ['a/b'], ['a?b'], ['a b']])('ID が %j の形なら、止める', (id) => {
+    expect(readEnvList({ envs: [{ ...raw, id }] }).ok).toBe(false);
+  });
+
+  it('ID が文字列でなければ、止める', () => {
+    expect(readEnvList({ envs: [{ ...raw, id: undefined }] }).ok).toBe(false);
   });
 
   it('envs が無ければ、止める', () => {

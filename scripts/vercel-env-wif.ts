@@ -190,14 +190,20 @@ function post(slug: string, project: string, wanted: WantedEnv[]) {
     // 作成の API のリファレンスの本文の項目には visibility が載っていないが、Vercel CLI も同じ API に visibility を送っている
     // （https://github.com/vercel/vercel/blob/main/packages/cli/src/util/env/add-env-record.ts）。
     // 断られても、黙って無視されて Secret で入っても、デモの書き込みか読み戻しで止まり、本番には書かない
-    const body = wanted.map((w) => ({ key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target }));
-    writeFileSync(join(dir, fileName), JSON.stringify(body), { mode: 0o600 });
-    const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', fileName], {
-      cwd: dir,
-      failure: 'Vercel への書き込みの呼び出しに失敗しました。',
-    });
-    const failures = createFailures(result);
-    if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
+    // 1 件ずつ送る。API は配列も受けるが、vercel api は、本文が配列だと JSON の文字列に直さずに送り、
+    // API に「Invalid JSON」で断られる（2026-11-29 に、3 件を配列で送ってデモで起きた。何も書かれなかった。
+    // 直すかどうかの判定が配列を外している: https://github.com/vercel/vercel/blob/main/packages/cli/src/util/client.ts の isJSONObject）。
+    // 途中の 1 件で止まっても、入った物は次の実行で「入っている」と判断され、残りだけを入れる
+    for (const w of wanted) {
+      const body = { key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target };
+      writeFileSync(join(dir, fileName), JSON.stringify(body), { mode: 0o600 });
+      const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', fileName], {
+        cwd: dir,
+        failure: `Vercel への書き込みの呼び出しに失敗しました（${w.key}）。`,
+      });
+      const failures = createFailures(result);
+      if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
+    }
   } finally {
     // Windows では、vercel が終わった直後の 1 秒ほど、フォルダを消せない（作業のフォルダにしたため。
     // 2026-11-29 にこの PC で、--generate=curl の後に消すと EPERM になり、やり直すと消せた）。消せるまでやり直す

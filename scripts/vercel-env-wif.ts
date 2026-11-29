@@ -6,7 +6,7 @@ import { diffUntouched, planEnvs, type Decision, type ExistingEnv, type WantedEn
 
 // Vercel のアプリが鍵なしで GCP の権限を借りる（WIF）ための 3 つの値を、2 つのプロジェクトに入れる。
 // 入れる先を人の手で選ぶと、入れ忘れや取り違えが起きる（#77）ので、先をここで決めて機械的に入れる。
-// 使い方は docs/SETUP.md。--check を付けると、読み取りと判断だけを行い、書き込まない。
+// 使い方は docs/SETUP.md の 9 章。--check を付けると、読み取りと判断だけを行い、書き込まない。
 
 // プールとプロバイダの ID は Terraform（infra/terraform/vercel_wif.tf）が決める。
 // 実物とずれたまま入れないよう、書き込みの前に gcloud で存在を確かめる
@@ -163,7 +163,7 @@ function main() {
   const ids = loadIdentifiers();
   secretsToHide = [ids.gcpProjectId, ids.slug, ids.prod, ids.demo];
 
-  requireTool('vercel', 'Vercel CLI を入れてください（docs/SETUP.md）。');
+  requireTool('vercel', 'Vercel CLI を入れてください（docs/SETUP.md の 9 章）。');
   requireTool('gcloud', 'Google Cloud CLI を入れてください。');
   if (!run('vercel', ['whoami']).ok) die("Vercel にログインしていません。'vercel login' を実行してください。");
   const account = run('gcloud', ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)']);

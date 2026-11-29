@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execute, type Run } from './vercel-env-flow';
 
@@ -113,6 +113,9 @@ type Options = {
   // 書き込みの呼び出し（失敗を含む）の直後に、作り物の状態を書き換える。N 件目（0 始まり）を渡す。
   // 書き込みのあいだに、別の人が変数を変えた場合を作るため
   afterPost?: (state: Record<string, Stored[]>, index: number) => void;
+  // 1 件でも書き込んだ後の、このプロジェクトの変数の一覧の読み取りだけを失敗させる（ほかのプロジェクトの読み取りは通す）。
+  // 先に書いたプロジェクトの読み戻しは通り、次のプロジェクトの、書く直前の読み直しだけが失敗する場合を作るため
+  failListOf?: string;
   // 1 件でも書き込んだ後の、一覧の読み取り、または値の復号で、コマンドが失敗でなく例外を投げる（想定外の例外）
   throwReadAfterWrite?: 'list' | 'decrypt';
   // vercel whoami の標準出力。省くと、利用者の名前が 1 行
@@ -225,6 +228,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
       if (m) {
         if (posts > 0 && options.throwReadAfterWrite === 'list') throw new TypeError('fake unexpected');
         if (posts > 0 && options.failReadAfterWrite === 'list') return ng('Error: fake read failure');
+        if (posts > 0 && options.failListOf === nameOf(m[1])) return ng('Error: fake read failure');
         return ok(JSON.stringify({ envs: state[nameOf(m[1])].map((e) => ({ ...e, value: 'ciphertext' })) }));
       }
       const d =/^\/v1\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
@@ -703,6 +707,8 @@ describe('流れ: 書き込みの後の確かめで、本番を守る', () => {
     const text = r.err.join('\n');
     expect(text).toContain('前からあった変数が、書き込みの前後で変わっています');
     expect(text).toContain('本番には書かずに止めました');
+    // 手で消す記録のフォルダとファイルの名前が、止まったときの表示に出る（文書が「出る」と書いている）
+    expect(text).toContain(`${basename(r.recordDir)} フォルダの demo.json`);
   });
 
   it('デモは 3 つとも入っていて、本番だけ作る: デモには書かず、本番にだけ 3 件を書いて、成功で終わる', () => {
@@ -1077,6 +1083,17 @@ describe('流れ: 先に書いたプロジェクトがあるときは、次を�
     const r = harness({ projects: prodWrongValue() }, ['--apply']);
     expect(r.exitCode).toBe(0);
     expect(r.patched.map((c) => c.key)).toEqual([KEYS[0]]);
+  });
+
+  it('本番を書く直前の読み直しが、読めなかった: 本番には何も書かず、デモには書いて確かめてあることも出して、失敗で終わる', () => {
+    const r = harness({ projects: { [demo]: [other(1)], [prod]: [other(1)] }, failListOf: prod }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    expect(postsTo(r, demo)).toHaveLength(3);
+    const text = r.err.join('\n');
+    expect(text).toContain('書く直前に読み直せませんでした');
+    expect(text).toContain('本番には何も書いていません');
+    expect(text).toContain('デモには、すでに書き込んで確かめてあります');
   });
 
   it('デモに書いているあいだに、本番は変わらなかった: 本番は読み直しの後、そのまま「書かずに済ませた」で成功で終わる', () => {

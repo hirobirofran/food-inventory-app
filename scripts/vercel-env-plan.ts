@@ -171,6 +171,8 @@ export function checkProjectsDiffer(prod: string, demo: string): Check {
 // 2 か所に書くと、片方だけ変えたときに、照合が実際に書く先と無関係になり、意味を失うため。
 // 並びは書く順番。デモが先なのは、Vercel には変更せずに試す方法が無く、本物の書き込みが最初の試験になるので、
 // 予想外の結果（入った種類や入れる先の形など）を、本番より先にデモで見て止めるため。
+// ただし、デモに書く物が無い回（デモが全部、決めたとおりに入っている）は、最初の書き込みが本番になる。
+// その回を止める作りにしないのは、止めると、デモが正しいままのとき、本番を直す手段が無くなる（デモを壊してから直すことになる）ため
 // プロジェクトごとに入れる環境は、本番用プレビューを動かさない決まりに合わせて絞ってあり、
 // アプリの SA を借りられる相手とも揃えてある（docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
 export type ProjectRole = 'prod' | 'demo';
@@ -325,7 +327,8 @@ export function parseEnvRows(rows: readonly unknown[], source: 'list' | 'record'
       key: e.key,
       type: e.type,
       // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
-      // 分けると、値を読める Config が、何度動かしても書き換えの判断のままになる（書き換えても、次の実行でまた書き換えることになる）ため
+      // null のままだと、isOwnConfigShape（項目が無いときは通す）が、null を secret などと同じに弾き、
+      // 値を読める Config の行が、毎回、書き換えられない形として止まるため
       visibility: e.visibility ?? undefined,
       // 文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
       target: isStr(e.target) ? [e.target] : (e.target ?? []),
@@ -402,7 +405,7 @@ export function createFailures(body: unknown): string[] {
 // 書き換える API の 200 の返事は、変数 1 件のオブジェクトで、null もありうる（文書の schema に nullable とある。
 // https://vercel.com/docs/rest-api/projects/edit-an-environment-variable）。
 // 成功の返事の形が文書で決まりきっていないので、成功の形は決めつけず、失敗と分かる形（error の項目）だけを失敗にする。
-// 書けたかどうかは、書き込みの後の読み戻しで確かめる（それが通らなければ、デモの時点で止まり、本番には書かない）
+// 書けたかどうかは、書き込みの後の読み戻しで確かめる（デモに書いたときは、それが通らなければ止まり、本番には書かない）
 export function editFailures(body: unknown): string[] {
   if (typeof body === 'object' && body !== null && !Array.isArray(body) && (body as { error?: unknown }).error !== undefined) return ['（返事がエラーでした）'];
   return [];

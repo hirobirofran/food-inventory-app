@@ -50,7 +50,7 @@ const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 // 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った ID だけ。
 // 返事から取った ID は、変数の ID（envValuePath と envEditPath が形を確かめる）と、プロジェクトの ID（resolveProject が形を確かめる）。
 // 環境で決まるパス（一時フォルダ）は載せない（post を参照）。
-// = ( ) は gcloud の --format=value(account) などに、@ はアカウントのメールアドレスに要る。
+// = ( ) は gcloud の --format=value(account) などに、@ はアプリのサービスアカウントのメールアドレス（APP_SA_EMAIL）に要る。
 // ? & + \ と空白は、どの引数にも要らないので通さない（& は cmd.exe でコマンドの区切りになる）。
 // 末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
 const SAFE_ARG = /^[A-Za-z0-9._\-/:=@()]+$/;
@@ -308,7 +308,8 @@ function report(ctx: Ctx, p: Checked, phase: 'check' | 'apply', blocked: boolean
 function reportAfterWrite(ctx: Ctx, project: Project, decisions: Decision[], writeKeys: ReadonlySet<string>, sent: readonly string[]) {
   const where = `${project.label}の ${describeTargets(project.environments)}`;
   for (const d of decisions) {
-    // 読み戻して、まだ無い（create）か、あるが決めたとおりでない（update か stop）か
+    // 読み戻した判断が create なら入っていない。update か stop なら、入ってはいるが決めたとおりでない。
+    // 言い方を分けるのは、「入っていない」と「入っているが違う」を、読者が取り違えないため
     const missing = d.action === 'create';
     if (d.action === 'keep') {
       ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている（この実行で書いた物を含む）`);
@@ -345,9 +346,11 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
   // mode で本人だけが読めるのは macOS と Linux。Windows では mode の読み取りの区別が効かず
   // （https://nodejs.org/api/fs.html#file-modes）、読める人は一時フォルダ（ユーザーごとのフォルダ）の権限で決まる。
   // 作る API には upsert（同じ物があれば上書きする指定）を付けない。作るのは、同じ名前の変数が 1 件も無いと判断した変数だけなので、
-  // 付ける理由が無い。付けないと、判断から書くまでのあいだに同じ名前の変数が現れたとき、上書きせずに失敗して止まる
+  // 付ける理由が無い。付けないと、判断から書くまでのあいだに同じ名前の変数が現れたとき、上書きせずに断られて止まりうる
   // （文書の 403 の説明に「cannot be created because it already exists」。
-  // https://vercel.com/docs/rest-api/projects/create-one-or-more-environment-variables ）
+  // https://vercel.com/docs/rest-api/projects/create-one-or-more-environment-variables ）。
+  // 文書は、どの組み合わせを「すでにある」とするか（同じ名前で入れる先が重なるときだけか）を書いていない。
+  // 重ならない同じ名前の行なら作成が通るかもしれないが、その場合は、読み戻しの判断が、同じ名前の変数 2 件として止める
   let dir: string | undefined;
   try {
     dir = fileStep(() => mkdtempSync(join(tmpdir(), 'vercel-env-')));
@@ -370,7 +373,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
         // 書き換えの API の本文の項目に visibility は無い（type はある）ので、送っても効くとは限らない。
         // 本文は key・target・type・value など（https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH /v9/projects/{idOrName}/env/{id}。
         // 2026-11-29 に、文書の OpenAPI で確かめた）。名前（key）は変えないので送らない。
-        // 書き換えで種類が変わってしまっても、読み戻しの判断が止める（デモの書き込みが最初の試験になるので、本番には書かない）
+        // 書き換えで種類が変わってしまっても、読み戻しの判断が止める（デモに書く物があるときは、デモが先に試験になるので、本番には書かない）
         const path = envEditPath(project, update.id);
         if (!path.ok) die(path.reason);
         apiPath = path.path;
@@ -383,7 +386,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
         // 省いたときにどちらになるかは書かれていない。Secret で入ると、後から Config に変えられない（同じ文書）。
         // 作成の API のリファレンスの本文の項目には visibility が載っていないが、Vercel CLI も同じ API に visibility を送っている
         // （https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/env/add-env-record.ts）。
-        // 断られても、黙って無視されて Secret で入っても、デモの書き込みか読み戻しで止まり、本番には書かない
+        // 断られても、黙って無視されて Secret で入っても、デモに書いたときは、その書き込みか読み戻しで止まり、本番には書かない
         apiPath = `/v10/projects/${project}/env`;
         body = { key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target };
         method = 'POST';
@@ -402,7 +405,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
   } finally {
     if (dir) {
       // Windows では、vercel が終わった直後の 1 秒ほど、フォルダを消せない（作業のフォルダにしたため。
-      // 2026-11-29 に Windows で、--generate=curl の後に消すと EPERM になり、やり直すと消せた）。消せるまでやり直す
+      // 2026-11-29 に Windows で、--generate=curl の後に消すと EPERM になり、やり直すと消せた）。消せるまでやり直す。
       // それでも消せなかったときに投げると、本来の結果（書き込みの失敗の理由や、成功した後の読み戻し）が隠れる。
       // 残った事だけを知らせて先へ進む。パスは OS のユーザー名を含むので出さない。中身は秘密でない値
       try {
@@ -443,13 +446,18 @@ function deleteRecord(ctx: Ctx, p: Pick<Destination, 'role'>): void {
   }
 }
 
+// 記録を残して止まるときの、次にすること。記録のフォルダとファイルの名前を出す（読者が、手で消す物を見つけられるように）
+function keepNote(ctx: Ctx, p: Pick<Resolved, 'role' | 'label'>): string {
+  const folder = `${basename(ctx.deps.recordDir)} フォルダの ${p.role}.json`;
+  return `記録は残してあります。${p.label}の変数を Vercel ダッシュボードの「Settings」→「Environment Variables」で確かめてから、${folder}を手で消すと、次から通常の流れに戻ります。`;
+}
+
 // 残っている記録があれば、判断の前に、今の一覧と比べる。
 // 変わっていなければ消して先へ進む。変わっているか、記録を読めないときは、記録を残して止まる（黙って捨てない）
 function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKeys: readonly string[]): void {
   const path = recordPath(ctx, p);
   if (!existsSync(path)) return;
-  const folder = `${basename(ctx.deps.recordDir)} フォルダの ${p.role}.json`;
-  const keep = `記録は残してあります。${p.label}の変数を Vercel ダッシュボードの「Settings」→「Environment Variables」で確かめてから、${folder}を手で消すと、次から通常の流れに戻ります。`;
+  const keep = keepNote(ctx, p);
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
@@ -475,7 +483,10 @@ function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKey
 // 判断だけだと、別の人が、本番の入れる変数を、目標と別の値に変えても、同じ「値が違います」の判断になり、そのまま上書きするため。値は比べるだけで、出さない
 function recheck(ctx: Ctx, scope: string, p: Checked, written: readonly string[]): Checked {
   const fresh = attempt(() => readExisting(ctx, scope, p.id, p.wanted), '書く直前の読み直しの途中で、想定外のエラーが起きました');
-  if (!fresh.ok) return die(fresh.reason, `${p.label}の状態を、書く直前に読み直せませんでした。${p.label}には何も書いていません。`);
+  if (!fresh.ok) {
+    // デモに書いた後に止まる所なので、デモは書いて確かめてあることも出す（読者が、どこまで進んだかを取り違えないため）
+    return die(fresh.reason, `${p.label}の状態を、書く直前に読み直せませんでした。${p.label}には何も書いていません。`, `${written.join('・')}には、すでに書き込んで確かめてあります。`);
+  }
   const plan = planEnvs(p.wanted, fresh.value);
   const planDiffers = plan.filter((d, i) => JSON.stringify(d) !== JSON.stringify(p.plan[i])).map((d) => d.key);
   const rowDiffers = diffOwnRows(p.before, fresh.value, p.wanted.map((w) => w.key));
@@ -565,7 +576,8 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, writeKeys, sent);
   // 変わっていたときは必ず出す。変わっていないことは、書き込みが失敗したときだけ出す（成功したときは、最後の行に含まれる）
   if (changed.length > 0 || !wrote.ok) problems.push(changedLine);
-  if (problems.length > 0) die(...problems, closing);
+  // 前からあった変数が変わっていたときは、記録を残して止まる。手で消す物（フォルダとファイルの名前）を出す
+  if (problems.length > 0) die(...problems, ...(changed.length > 0 ? [keepNote(ctx, p)] : []), closing);
   // 読み戻しと前後の比べが通ったので、記録は要らない
   deleteRecord(ctx, p);
   ctx.deps.log(`${p.label}に入れ、読み戻して確かめました。`);
@@ -675,7 +687,9 @@ function main(ctx: Ctx) {
     );
   }
 
-  // プロジェクトごとに、書く → 読み戻す → 通ったら次へ。デモで確かめられなければ、本番には書かない。
+  // プロジェクトごとに、書く → 読み戻す → 通ったら次へ。デモに書いて確かめられなければ、本番には書かない。
+  // デモに書く物が無い回（デモが全部、決めたとおりに入っている）は、最初の書き込みが本番になり、本番の書き込みが、
+  // デモの確かめを経ない。この回を止める作りにしないのは、止めると、デモが正しいままのとき、本番を直す手段が無くなるため（デモを壊してから直すことになる）。
   // 先に書いたプロジェクトがあるときは、次のプロジェクトを、処理の直前に読み直して確かめる（recheck）
   const written: string[] = [];
   checked.forEach((first, i) => {

@@ -17,6 +17,9 @@ export function parseJson(text: string): { ok: true; value: unknown } | { ok: fa
 // 外のコマンドの返事が、項目を読めるオブジェクトか。null と配列は、項目を読もうとしても想定と違う形になるので外す。
 // 返事の形の確かめを、書き下さずにここ 1 か所にするため（書き下すと、配列を通す所と通さない所がばらばらになる）
 export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isStrOrNone = (v: unknown) => v === undefined || v === null || isStr(v);
+const isStrArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
 
 export type WantedEnv = { key: string; value: string; target: readonly string[] };
 
@@ -134,60 +137,49 @@ export function writeItems(wanted: readonly WantedEnv[], plan: readonly Decision
   return { ok: true, items };
 }
 
-// 入れる変数の行を、2 つの一覧の間で比べる。変わった変数の名前を返す（値は返さない）。
-// 判断（planEnvs）の比べだけでは、行の ID・値・入れる先・更新時刻が変わっても、判断（update など）が同じなら見落とす。
-// 本番に書く直前に、別の人が入れる変数を目標と別の値に変えても、同じ「値が違います」と判断され、そのまま上書きするため。
-// 書き換えの API には、条件付きの更新（更新時刻が同じときだけ書く、など）の指定が無い
-// （https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH の引数と本文に無い。2026-11-29 に OpenAPI で確かめた）。
-// なので、書く直前の読み直しで比べる。値の比べは、復号して読めた行だけ（読めない行は、どちらも値が無い）
-export function diffOwnRows(before: readonly ExistingEnv[], after: readonly ExistingEnv[], ownKeys: readonly string[]): string[] {
+// 行を、2 つの一覧の間で比べる。変わった変数の名前を返す（値は返さない）。比べる項目の組をここ 1 か所にして、
+// 入れる変数の比べ（diffOwnRows）と、それ以外の比べ（diffUntouched）で、項目が食い違わないようにする
+// （2 つに分けて持つと、片方に項目を足したとき、もう片方を直し忘れても、型にもテストにも出ない）。
+// 同じ名前の行は、ID の順に並べ、名前ごとにまとめて比べる。行が増えた・減った・別の ID になった、は、その名前の並びの違いとして出る。
+// type だけでは Config と Secret を見分けきれない（visibility が本体）ので、visibility も比べる。
+// ブランチとカスタム環境も、入れる先の一部なので比べる。
+// 値は、復号して読めた行だけが持つ（入れる変数以外は復号しないので、どちらも無く、比べに影響しない。読めない行も、どちらも無い）
+function diffRows(before: readonly ExistingEnv[], after: readonly ExistingEnv[], pick: (key: string) => boolean): string[] {
   const snapshot = (list: readonly ExistingEnv[], key: string) =>
     JSON.stringify(
       list
         .filter((e) => e.key === key)
         .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        .map((e) => [e.id, e.value ?? null, [...e.target].sort(), e.updatedAt ?? null]),
+        .map((e) => [
+          e.id,
+          e.type,
+          e.visibility ?? null,
+          [...e.target].sort(),
+          e.gitBranch ?? null,
+          [...(e.customEnvironmentIds ?? [])].sort(),
+          e.updatedAt ?? null,
+          e.value ?? null,
+        ]),
     );
-  return ownKeys.filter((k) => snapshot(before, k) !== snapshot(after, k));
+  const keys = [...new Set([...before, ...after].map((e) => e.key))].filter(pick);
+  return keys.filter((k) => snapshot(before, k) !== snapshot(after, k));
+}
+
+// 入れる変数の行の比べ。判断（planEnvs）の比べだけでは、行の ID・値・入れる先・更新時刻が変わっても、判断（update など）が同じなら見落とす。
+// 本番に書く直前に、別の人が入れる変数を目標と別の値に変えても、同じ「値が違います」と判断され、そのまま上書きするため。
+// 判断は、同じ名前の行だけを入力にする関数なので、その行が全項目で同じなら、判断も同じになる。
+// なので、書く直前の読み直しは、この比べだけで足りる（判断を重ねて比べない）。
+// 書き換えの API には、条件付きの更新（更新時刻が同じときだけ書く、など）の指定が無い
+// （https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH の引数と本文に無い。2026-11-29 に OpenAPI で確かめた）。
+// なので、書く直前の読み直しで比べる
+export function diffOwnRows(before: readonly ExistingEnv[], after: readonly ExistingEnv[], ownKeys: readonly string[]): string[] {
+  return diffRows(before, after, (k) => ownKeys.includes(k));
 }
 
 // 書き込みが、前からあった変数に触れていないことの確認用。
 // 書き込む行は ID や名前で指しているが、API の挙動が想定と違えば、ほかの変数が変わりうるので、結果で確かめる
-export function diffUntouched(
-  before: readonly ExistingEnv[],
-  after: readonly ExistingEnv[],
-  ownKeys: readonly string[],
-): string[] {
-  // type だけでは Config と Secret を見分けきれない（visibility が本体）ので、visibility も比べる。
-  // ブランチとカスタム環境も、入れる先の一部なので比べる。
-  // id は Map の鍵で、同じ id どうしだけを比べるので、中身には入れない
-  const snapshot = (list: readonly ExistingEnv[]) =>
-    new Map(
-      list
-        .filter((e) => !ownKeys.includes(e.key))
-        .map((e) => {
-          const snap = JSON.stringify([
-            e.key,
-            [...e.target].sort(),
-            e.type,
-            e.visibility ?? null,
-            e.gitBranch ?? null,
-            [...(e.customEnvironmentIds ?? [])].sort(),
-            e.updatedAt,
-          ]);
-          return [e.id, { key: e.key, snap }] as const;
-        }),
-    );
-  const b = snapshot(before);
-  const a = snapshot(after);
-  const changed = new Set<string>();
-  for (const [id, v] of b) {
-    if (a.get(id)?.snap !== v.snap) changed.add(v.key);
-  }
-  for (const [id, v] of a) {
-    if (!b.has(id)) changed.add(v.key);
-  }
-  return [...changed];
+export function diffUntouched(before: readonly ExistingEnv[], after: readonly ExistingEnv[], ownKeys: readonly string[]): string[] {
+  return diffRows(before, after, (k) => !ownKeys.includes(k));
 }
 
 // 本番とデモに同じ名前が書かれていると、デモ用の書き込みが本番に入ってしまう。
@@ -230,9 +222,13 @@ export const DESTINATIONS: readonly Destination[] = [
 // 一覧の名前も、元は同じ .env.local から来るため。その場合は、一覧と書いた名前が揃って逆になり、照合は通る
 export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
 export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
-const BORROWER_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):environment:([A-Za-z0-9_-]+)$/;
+// チームとプロジェクトの名前の形。入口の確かめ（NAME_SHAPE）と、借りられる相手の一覧からの取り出しが、同じ形を使うため
+// （別々に書くと、入口は通るのに一覧からは取り出せない名前ができ、本当の理由と違う文で止まる）
+const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*';
+export const NAME_SHAPE = new RegExp(`^${NAME}$`);
+const BORROWER_REST = new RegExp(`^(${NAME}):environment:([A-Za-z0-9_-]+)$`);
 // チームの名前の後ろ（:project:<プロジェクト>:environment:<環境>）が、BORROWER_REST と同じ形か
-const OTHER_TEAM_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):project:[A-Za-z0-9][A-Za-z0-9._-]*:environment:[A-Za-z0-9_-]+$/;
+const OTHER_TEAM_REST = new RegExp(`^(${NAME}):project:${NAME}:environment:[A-Za-z0-9_-]+$`);
 
 // 許可の一覧は、gcloud が返した JSON の文字列のまま受ける。JSON でないときの扱いも、ここで決めるため
 export function checkBorrowers(
@@ -243,13 +239,12 @@ export function checkBorrowers(
   const unreadable = (what: string) => stop(`アプリのサービスアカウントの許可の一覧を読み解けません（${what}）。確かめきれないので、何も書かずに止めます。`);
   const parsed = parseJson(policyText);
   if (!parsed.ok) return unreadable('返事が JSON ではありません');
-  const policy = parsed.value;
-  const bindings = (policy as { bindings?: unknown } | null)?.bindings;
+  const bindings = isRecord(parsed.value) ? parsed.value.bindings : undefined;
   if (!Array.isArray(bindings)) return unreadable('返事の形が想定と違います');
-  const mine = bindings.filter((b) => (b as { role?: unknown } | null)?.role === WORKLOAD_IDENTITY_USER_ROLE) as { members?: unknown; condition?: unknown }[];
+  const mine = bindings.filter((b): b is Record<string, unknown> => isRecord(b) && b.role === WORKLOAD_IDENTITY_USER_ROLE);
   if (mine.length === 0) return unreadable('Vercel の相手に当たる許可がありません');
   if (mine.some((b) => b.condition !== undefined)) return unreadable('条件が付いた許可があります');
-  if (mine.some((b) => !Array.isArray(b.members) || b.members.some((m) => typeof m !== 'string'))) return unreadable('相手の形が想定と違います');
+  if (mine.some((b) => !isStrArray(b.members))) return unreadable('相手の形が想定と違います');
 
   const teamBase = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:`;
   const prefix = `${teamBase}${scope.teamSlug}:project:`;
@@ -338,10 +333,7 @@ export const envEditPath = (project: string, id: string) => envRowPath('v9', pro
 // ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。空の ID や重複した ID があると、
 // 別々の行が同じ鍵になり、変化を見落としうる
 const bad = (what: string) => stop(`Vercel の変数の一覧に、想定と違う形の${what}があります。確かめきれないので止めます。`);
-// 読み手ごとに止める文が違うので、止める文を作る関数を受ける（既定は、一覧の文）
-const isStr = (v: unknown): v is string => typeof v === 'string';
-const isStrOrNone = (v: unknown) => v === undefined || v === null || isStr(v);
-const isStrArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
+// fail は、読み手ごとに止める文が違うので、止める文を作る関数を受ける（既定は、一覧の文）
 export function parseEnvRows(rows: readonly unknown[], fail: (what: string) => ReturnType<typeof stop> = bad): Check<{ envs: ExistingEnv[] }> {
   const seen = new Set<string>();
   const envs: ExistingEnv[] = [];
@@ -378,32 +370,30 @@ export function parseEnvRows(rows: readonly unknown[], fail: (what: string) => R
 // 一覧の API の返事を、判断に使う形にそろえる。返事の形は
 // https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
 export function readEnvList(body: unknown): Check<{ envs: ExistingEnv[] }> {
-  const b = (body ?? {}) as {
-    envs?: unknown;
-    hiddenProductionEnvCount?: unknown;
-    pagination?: { next?: unknown } | null;
-  };
-  if (!Array.isArray(b.envs)) return stop('Vercel の変数の一覧の形が想定と違います。');
+  if (!isRecord(body)) return stop('Vercel の変数の一覧の形が想定と違います。');
+  const { envs, hiddenProductionEnvCount } = body;
+  if (!Array.isArray(envs)) return stop('Vercel の変数の一覧の形が想定と違います。');
+  const pagination = isRecord(body.pagination) ? body.pagination : undefined;
   // 見えない変数があると、同じ名前が既にあるかを確かめきれない
-  if (b.hiddenProductionEnvCount) {
+  if (hiddenProductionEnvCount) {
     return stop('この権限では読めない Production の変数があります。確かめきれないので止めます。');
   }
   // 次のページがあると、そこにある変数を見落とし、前後の比べが一部だけになる
-  if (b.pagination?.next != null) {
+  if (pagination?.next != null) {
     return stop('Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。');
   }
-  return parseEnvRows(b.envs);
+  return parseEnvRows(envs);
 }
 
 // 書き込む前の一覧の記録（値を含めない）。前後の比べに使う項目だけを持つ。
 // 次の実行で、書き込みの後に確かめられなかったプロジェクトを、書き込む前と比べるため。
 // 変数の ID とプロジェクトの ID は環境固有の識別子なので、記録は .gitignore で外したフォルダに置く
 export const RECORD_VERSION = 1;
-export function buildRecord(projectId: string, label: string, envs: readonly ExistingEnv[]): string {
+export function buildRecord(projectId: string, envs: readonly ExistingEnv[]): string {
   const rows = envs.map(({ id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt }) => ({
     id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt,
   }));
-  return JSON.stringify({ version: RECORD_VERSION, projectId, label, envs: rows });
+  return JSON.stringify({ version: RECORD_VERSION, projectId, envs: rows });
 }
 // 読めない（壊れている、別のプロジェクトの物、形が違う）ときは、理由を付けて止める。黙って捨てない
 export function parseRecord(text: string, projectId: string): Check<{ envs: ExistingEnv[] }> {

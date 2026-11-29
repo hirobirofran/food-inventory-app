@@ -216,6 +216,11 @@ describe('diffOwnRows（入れる変数の行そのものの比べ）', () => {
     ['入れる先', { target: ['production', 'preview'] }],
     ['更新時刻', { updatedAt: 11 }],
     ['行の ID', { id: 'id-new' }],
+    // 判断（planEnvs）が行を見る項目。行の比べが見ないと、判断の比べに頼ることになる（行の比べ 1 つで足りることの確かめ）
+    ['種類', { type: 'plain' }],
+    ['visibility', { visibility: 'secret' }],
+    ['ブランチの指定', { gitBranch: 'fake-branch' }],
+    ['カスタム環境', { customEnvironmentIds: ['fake-env'] }],
   ] as [string, Partial<ExistingEnv>][])('%s が変わっていたら、その変数の名前を返す（判断が同じでも）', (_n, over) => {
     expect(diffOwnRows([row()], [row(over)], keys)).toEqual(['FAKE_A']);
   });
@@ -432,21 +437,23 @@ describe('readEnvList', () => {
 
 describe('書き込む前の記録', () => {
   const envs: ExistingEnv[] = [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_B', id: 'id-2', value: 'secret-fake-value' })];
+  // 記録は値を持たない。前後の比べの相手（一覧の読み取り）も、入れる変数以外は復号しないので値が無い。比べの相手を、その形にする
+  const withoutValue = (list: ExistingEnv[]) => list.map((e) => ({ ...e, value: undefined }));
 
   it('記録に書いて読み直すと、前後の比べに使う項目が同じに戻り、値は含まれない', () => {
-    const text = buildRecord('prj_fake', 'デモ', envs);
+    const text = buildRecord('prj_fake', envs);
     expect(text).not.toContain('secret-fake-value');
     const r = parseRecord(text, 'prj_fake');
-    expect(r.ok && diffUntouched(r.envs, envs, [])).toEqual([]);
+    expect(r.ok && diffUntouched(r.envs, withoutValue(envs), [])).toEqual([]);
   });
 
   it('記録の中身が変わっていれば、比べで差になる', () => {
-    const r = parseRecord(buildRecord('prj_fake', 'デモ', envs), 'prj_fake');
-    expect(r.ok && diffUntouched(r.envs, [envs[0], { ...envs[1], updatedAt: 99 }], [])).toEqual(['FAKE_B']);
+    const r = parseRecord(buildRecord('prj_fake', envs), 'prj_fake');
+    expect(r.ok && diffUntouched(r.envs, withoutValue([envs[0], { ...envs[1], updatedAt: 99 }]), [])).toEqual(['FAKE_B']);
   });
 
   it('別のプロジェクトの記録・壊れた記録・形が違う記録は、理由を付けて止める', () => {
-    const good = buildRecord('prj_fake', 'デモ', envs);
+    const good = buildRecord('prj_fake', envs);
     expect(reason(parseRecord(good, 'prj_other'))).toContain('別のプロジェクト');
     expect(reason(parseRecord('not json', 'prj_fake'))).toContain('JSON');
     expect(reason(parseRecord(JSON.stringify({ version: 2, projectId: 'prj_fake', envs: [] }), 'prj_fake'))).toContain('形');

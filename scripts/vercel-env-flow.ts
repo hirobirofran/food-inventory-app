@@ -17,6 +17,7 @@ import {
   isRecord,
   meaningfulLines,
   needsValue,
+  NAME_SHAPE,
   parseArgs,
   parseJson,
   parseRecord,
@@ -49,7 +50,7 @@ const PROVIDER_ID = 'vercel';
 
 // 外のコマンドの引数に載るので、想定外の文字（オプションに見える先頭の -、シェルの特殊文字）を通さない。
 // Windows では .cmd を呼ぶためにシェル経由で起動する。引数を文字列に連結するため、通る形をここで限る
-const NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// （名前の形 NAME_SHAPE は、借りられる相手の一覧の読み取りと同じ定義を使う。vercel-env-plan.ts）
 const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 // 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った ID だけ。
 // 返事から取った ID は、変数の ID（envValuePath と envEditPath が形を確かめる）と、プロジェクトの ID（resolveProject が形を確かめる）。
@@ -59,10 +60,10 @@ const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 // 末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
 const SAFE_ARG = /^[A-Za-z0-9._\-/:=@()]+$/;
 
-// 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
-// 別々に持つと、名前を足したときに片方だけ直して、有るかは確かめるが形は確かめない変数ができるため
 const SA_EMAIL_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/;
 
+// 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
+// 別々に持つと、名前を足したときに片方だけ直して、有るかは確かめるが形は確かめない変数ができるため
 const IDENTIFIER_SHAPES = {
   GCP_PROJECT_ID: GCP_PROJECT_ID_SHAPE,
   APP_SA_EMAIL: SA_EMAIL_SHAPE,
@@ -111,7 +112,8 @@ function attempt<T>(fn: () => T, unexpected: string): Check<{ value: T }> {
   }
 }
 
-export type Run = { ok: boolean; stdout: string; stderr: string };
+// timedOut は、決めた実行の期限を超えて止められたとき（入口の run が付ける。ok は false になる）
+export type Run = { ok: boolean; stdout: string; stderr: string; timedOut?: boolean };
 
 export type Deps = {
   // 書き込む前の一覧の記録を置くフォルダ（リポジトリ直下の、.gitignore で外した専用のフォルダ）。
@@ -137,6 +139,10 @@ function exec(ctx: Ctx, cmd: string, args: string[], opts: { cwd?: string } = {}
   return ctx.deps.run(cmd, args, opts);
 }
 
+// 外のコマンドが失敗した理由の 1 行。期限を超えたときは、標準エラーに理由が無いので、期限のことだと分かる文にする
+const TIMED_OUT_LINE = '外のコマンドが、決めた期限内に終わりませんでした。';
+const reasonLine = (r: Run) => (r.timedOut ? TIMED_OUT_LINE : pickErrorLine(r.stderr));
+
 // 入っているかの確認（--version）は、ログインの確認が失敗したときだけにする。
 // ログインの確認が通れば入っているのは明らかで、gcloud --version は部品の一覧まで出すので遅いため。
 // 失敗したときは、入っていないのか、それ以外なのかで案内を分ける。
@@ -145,8 +151,9 @@ function exec(ctx: Ctx, cmd: string, args: string[], opts: { cwd?: string } = {}
 function requireLogin(ctx: Ctx, cmd: string, loginArgs: string[], installHint: string, loginCommand: string): Run {
   const r = exec(ctx, cmd, loginArgs);
   if (r.ok) return r;
-  if (!exec(ctx, cmd, ['--version']).ok) die(`${cmd} を実行できませんでした。${installHint}`);
-  return die(`${cmd} にログインしているかを確かめられませんでした。ログインしていないときは、'${loginCommand}' を実行してください。`, pickErrorLine(r.stderr));
+  // 期限を超えたのは、入っていないからではないので、入っているかの確認には進まない
+  if (!r.timedOut && !exec(ctx, cmd, ['--version']).ok) die(`${cmd} を実行できませんでした。${installHint}`);
+  return die(`${cmd} にログインしているかを確かめられませんでした。ログインしていないときは、'${loginCommand}' を実行してください。`, reasonLine(r));
 }
 
 function loadIdentifiers(ctx: Ctx) {
@@ -176,7 +183,7 @@ function loadIdentifiers(ctx: Ctx) {
 
 function gcloudValue(ctx: Ctx, args: string[], failure: string): string {
   const r = exec(ctx, 'gcloud', args);
-  if (!r.ok) die(failure, pickErrorLine(r.stderr));
+  if (!r.ok) die(failure, reasonLine(r));
   return r.stdout.trim();
 }
 
@@ -184,10 +191,12 @@ function gcloudValue(ctx: Ctx, args: string[], failure: string): string {
 // 返事を JSON として読めなかったときも、同じ failure を先に出して、どの呼び出しかが分かるようにする。
 // ただし書き込みの呼び出しは、コマンドが成功した後に読めなかったとき、書き込めたかどうかが分からないので、
 // 「失敗しました」と言い切る failure でなく、unreadable を出す
-type VercelCall = { failure: string; unreadable?: string; extra?: string[]; cwd?: string };
+// timedOut は、期限を超えたときの文。書き込みの呼び出しは、期限を超えたとき、反映したかが分からないので、
+// 「失敗しました」と言い切る failure でなく、これを出す
+type VercelCall = { failure: string; unreadable?: string; timedOut?: string; extra?: string[]; cwd?: string };
 function vercelJson(ctx: Ctx, scope: string, path: string, call: VercelCall): unknown {
   const r = exec(ctx, 'vercel', ['api', path, '--scope', scope, ...(call.extra ?? [])], { cwd: call.cwd });
-  if (!r.ok) die(call.failure, pickErrorLine(r.stderr));
+  if (!r.ok) die(r.timedOut && call.timedOut ? call.timedOut : call.failure, reasonLine(r));
   const parsed = parseJson(r.stdout);
   if (!parsed.ok) die(call.unreadable ?? call.failure, 'Vercel の API の返事を、JSON として読めませんでした。');
   return parsed.value;
@@ -235,8 +244,9 @@ function decryptOwn(ctx: Ctx, scope: string, project: string, envs: readonly Exi
     if (!isRecord(one)) die(`${e.key} の値を返す Vercel の API の返事の形が、想定と違います。`);
     // 読めた値として扱うのは、decrypted が true で、value が文字列のときだけ。
     // decrypted が false の返事に value（暗号文など）が付いていても、平文と取り違えて「違う値」とみなし、書き換えないようにするため。
-    // 文書の 200 の schema で、decrypted は必須の真偽値（https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
-    // それ以外は、値を読めなかった行として扱う。判断が、値を読めない行は書き換えずに止める（planEnvs）
+    // 文書の 200 の schema は返事の形を 3 通りにし、うち 2 通りは decrypted を必須の真偽値にしているが、残る 1 通りは必須にしていない
+    // （https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id。2026-11-29 に OpenAPI で確かめた）。
+    // decrypted が無い返事も含め、それ以外は、値を読めなかった行として扱う。判断が、値を読めない行は書き換えずに止める（planEnvs）
     return { ...e, value: one.decrypted === true && typeof one.value === 'string' ? one.value : undefined };
   });
 }
@@ -268,16 +278,18 @@ function describeRow(e: ExistingEnv): string {
 // blocked は、どこかのプロジェクトに止まる行があるとき。その回は、どの行も書かないので、
 // 「作る」「書き換える」と出すと、書いたように読めるため、書かないと分かる言い方にする
 function report(ctx: Ctx, p: Checked, phase: 'check' | 'apply', blocked: boolean) {
+  // stop の文は、止まる行があるかによらず同じ（どちらの回も、どこにも書かずに止まる）
+  const stopText = { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' };
   const text = blocked
     ? {
         create: { check: 'まだ無い。止まる行があるので、--apply を付けても作らない', apply: 'まだ無い。止まる行があるので、作らない' },
         update: { check: 'この行は、止まる行があるので、--apply を付けても書き換えない', apply: 'この行は、止まる行があるので、書き換えない' },
-        stop: { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' },
+        stop: stopText,
       }
     : {
         create: { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る' },
         update: { check: '--apply を付けて動かすと、この行を書き換える', apply: 'この行を書き換える' },
-        stop: { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' },
+        stop: stopText,
       };
   const where = `${p.label}の ${describeTargets(p.environments)}`;
   for (const d of p.plan) {
@@ -292,46 +304,61 @@ function report(ctx: Ctx, p: Checked, phase: 'check' | 'apply', blocked: boolean
   }
 }
 
+// 書き込みの後（途中で止まった後を含む）に読み戻した、変数ごとの分類。表示（reportAfterWrite）と、問題の判定（applyProject）が、
+// 同じ分類を使うため、ここ 1 か所に置く（別々に書くと、分類を足したときに片方だけ直し、表示と判定が食い違う）。
+// - ok: 決めたとおりに入っている（この実行で書いた物を含む）
+// - ownChanged: 書き込みの前には決めたとおりに入っていて、送ろうとしていないのに、決めたとおりでなくなった
+// - sentWrong: 成功の返事が来たのに、決めたとおりでない
+// - unsentAsPlanned: まだ成功の返事が来ていない（書き込みが途中で止まった）。書く前の判断のまま
+// - unsentChanged: まだ成功の返事が来ていないのに、書く前の判断と違う（送信に失敗した変数が、実際には別の形で入っていた、など）
+type AfterWrite = 'ok' | 'ownChanged' | 'sentWrong' | 'unsentAsPlanned' | 'unsentChanged';
+function classifyAfterWrite(d: Decision, plan: readonly Decision[], writeKeys: ReadonlySet<string>, sent: readonly string[]): AfterWrite {
+  if (d.action === 'keep') return 'ok';
+  if (!writeKeys.has(d.key)) return 'ownChanged';
+  if (sent.includes(d.key)) return 'sentWrong';
+  return d.action === plan.find((x) => x.key === d.key)?.action ? 'unsentAsPlanned' : 'unsentChanged';
+}
+
 // 書き込みの後（途中で止まった後を含む）の読み戻しの行。
 // 入っていない変数は、次の 3 つを分ける。読者が、書いていないのか、書いたのに無いのか、前からあったのに消えたのかを、取り違えないため。
 // - 送ろうとして、まだ成功の返事が来ていない物（書き込みが途中で止まったので、入っていないのは当然）
 // - 成功の返事が来たのに、入っていない物（書いたのに入っていない）
 // - 書き込みの前には決めたとおりに入っていて、送ろうとしていない物（前からあったのに、入っていない）
 // 入っている物も、読み戻しでは、この実行で書いた物を含む。「何もしない」と出すと、書いていないように読めるので、言い方を変える
-function reportAfterWrite(ctx: Ctx, project: Project, decisions: Decision[], writeKeys: ReadonlySet<string>, sent: readonly string[]) {
+function reportAfterWrite(ctx: Ctx, project: Project, kinds: readonly (readonly [Decision, AfterWrite])[]) {
   const where = `${project.label}の ${describeTargets(project.environments)}`;
-  for (const d of decisions) {
+  for (const [d, kind] of kinds) {
     // 読み戻した判断が create なら入っていない。update か stop なら、入ってはいるが決めたとおりでない。
     // 言い方を分けるのは、「入っていない」と「入っているが違う」を、読者が取り違えないため
     const missing = d.action === 'create';
-    if (d.action === 'keep') {
-      ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている（この実行で書いた物を含む）`);
-    } else if (!writeKeys.has(d.key)) {
-      ctx.deps.log(`${d.key}（${where}）: 書き込みの前には決めたとおりに入っていたが、読み戻すと${missing ? '入っていない' : '、決めたとおりでなくなっている'}`);
-    } else if (sent.includes(d.key)) {
-      ctx.deps.log(`${d.key}（${where}）: 書いたのに${missing ? '入っていない' : '、読み戻すと決めたとおりでない'}`);
-    } else {
-      ctx.deps.log(`${d.key}（${where}）: 書き込みが途中で止まったので、${missing ? '入っていない' : 'まだ決めたとおりでない'}`);
-    }
+    const line = (text: string) => ctx.deps.log(`${d.key}（${where}）: ${text}`);
+    if (kind === 'ok') line('決めたとおりに入っている（この実行で書いた物を含む）');
+    else if (kind === 'ownChanged') line(`書き込みの前には決めたとおりに入っていたが、読み戻すと${missing ? '入っていない' : '、決めたとおりでなくなっている'}`);
+    else if (kind === 'sentWrong') line(`書いたのに${missing ? '入っていない' : '、読み戻すと決めたとおりでない'}`);
+    else if (kind === 'unsentChanged') line(`書き込みが途中で止まっていて、書く前の判断とも違う状態で、${missing ? '入っていない' : '決めたとおりでない'}`);
+    else line(`書き込みが途中で止まったので、${missing ? '入っていない' : 'まだ決めたとおりでない'}`);
   }
 }
 
 // エラーの本文には、OS のユーザー名を含むパスが入りうるので出さず、種類を表す短い名前（EPERM、TypeError など）だけを添える
 // 例外から、code か name の項目を取り出す所もここに置く。呼ぶ側が、本文（e.message）を出す道を、書き写さないで済むため
 const kindOf = (e: unknown, field: 'code' | 'name' = 'code') => {
-  const v = (e as Record<string, unknown> | null)?.[field];
+  const v = isRecord(e) ? e[field] : undefined;
   return typeof v === 'string' && /^[A-Za-z0-9_]+$/.test(v) ? `（${v}）` : '';
 };
 
 // ファイルの操作のエラー（ディスクの空き、他のプロセスによるロックなど）を、起きたその場で Stop に変える。
-// post の中でそれ以外の例外が出たときと、文を分けるため（ファイルやディスクを疑わせる文を、別の原因で出さない）
-function fileStep<T>(fn: () => T): T {
+// 文を呼ぶ側が決めるのは、ファイルやディスクを疑わせる文を、別の原因で出さないため。
+// エラーの本文を出さず、種類（kindOf）だけを添える決まりを、ファイルの操作の全部でここ 1 か所にするため
+function fsOrDie<T>(fn: () => T, message: (kind: string) => string, ...more: string[]): T {
   try {
     return fn();
   } catch (e) {
-    return die(`書き込みの途中で、本文のファイルの操作に失敗しました${kindOf(e)}。`);
+    return die(message(kindOf(e)), ...more);
   }
 }
+// post の中のファイルの操作。post の中でそれ以外の例外が出たときと、文を分ける
+const fileStep = <T>(fn: () => T): T => fsOrDie(fn, (kind) => `書き込みの途中で、本文のファイルの操作に失敗しました${kind}。`);
 
 // 失敗は Stop で投げる。呼ぶ側（applyProject）が attempt で受けて、読み戻しと前後の比べを済ませてから止める。
 // 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく。
@@ -364,7 +391,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
       let method: 'POST' | 'PATCH';
       if (updateId !== undefined) {
         // 書き換える。type と visibility は送らない。書き換える行はすでに Config（planEnvs の判断）で、種類を変えないため。
-        // 書き換えの API の本文の項目に visibility は無い（type はある）ので、送っても効くとは限らない。
+        // 書き換えの API の本文には visibility の項目が無く、項目の外を受け付けない（additionalProperties が false。type はある）ので、送ると断られうる。
         // 本文は key・target・type・value など（https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH /v9/projects/{idOrName}/env/{id}。
         // 2026-11-29 に、文書の OpenAPI で確かめた）。名前（key）は変えないので送らない。
         // 書き換えで種類が変わってしまっても、読み戻しの判断が止める（デモに書く物があるときは、デモが先に試験になるので、本番には書かない）
@@ -389,6 +416,9 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
       const result = vercelJson(ctx, scope, apiPath, {
         failure: `Vercel への書き込みの呼び出しに失敗しました（${w.key}）。`,
         unreadable: `Vercel への書き込みの呼び出しは終わりましたが、返事を読めませんでした（${w.key}）。書き込めたかどうかは、この返事からは分かりません。`,
+        // 期限を超えた呼び出しは、止められても、反映したかが分からない。Windows では止まらずに動き続けて、あとから反映されることもある
+        // （入口の run のコメント）。残りの書き込みは送らず、この後の読み戻しと前後の比べに進む
+        timedOut: `Vercel への書き込みの呼び出しが、期限内に終わりませんでした（${w.key}）。書き込めたかどうかは分かりません。期限を超えた呼び出しは、あとから反映されることがあります。`,
         extra: ['-X', method, '--input', fileName],
         cwd: dir,
       });
@@ -419,16 +449,17 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
 const recordPath = (ctx: Ctx, p: Pick<Destination, 'role'>) => join(ctx.deps.recordDir, `${p.role}.json`);
 
 function saveRecord(ctx: Ctx, p: Resolved & { before: ExistingEnv[] }): void {
-  try {
-    mkdirSync(ctx.deps.recordDir, { recursive: true });
-    const path = recordPath(ctx, p);
-    // 一度別名で書いてから名前を付ける。書きかけのファイルを残すと、次の実行で「読めない記録」として止まるため
-    const tmp = `${path}.tmp`;
-    writeFileSync(tmp, buildRecord(p.id, p.label, p.before), { mode: 0o600 });
-    renameSync(tmp, path);
-  } catch (e) {
-    die(`${p.label}の、書き込む前の記録を保存できませんでした${kindOf(e)}。記録が無いと、書き込みの後に確かめられなかったときに比べられないので、何も書かずに止めます。`);
-  }
+  fsOrDie(
+    () => {
+      mkdirSync(ctx.deps.recordDir, { recursive: true });
+      const path = recordPath(ctx, p);
+      // 一度別名で書いてから名前を付ける。書きかけのファイルを残すと、次の実行で「読めない記録」として止まるため
+      const tmp = `${path}.tmp`;
+      writeFileSync(tmp, buildRecord(p.id, p.before), { mode: 0o600 });
+      renameSync(tmp, path);
+    },
+    (kind) => `${p.label}の、書き込む前の記録を保存できませんでした${kind}。記録が無いと、書き込みの後に確かめられなかったときに比べられないので、何も書かずに止めます。`,
+  );
 }
 
 // 成功したときの消し忘れは、次の実行が「変わっていない」と確かめて消すので、消せなくても止めない。パスは出さない
@@ -446,18 +477,21 @@ function keepNote(ctx: Ctx, p: Pick<Resolved, 'role' | 'label'>): string {
   return `記録は残してあります。${p.label}の変数を Vercel ダッシュボードの「Settings」→「Environment Variables」で確かめてから、${folder}を手で消すと、次から通常の流れに戻ります。`;
 }
 
+// 記録を残して止まるときの文。前からあった変数が変わっていれば、手で消す手順（keepNote）。
+// 変わっていなければ、次に動かしたときに、スクリプトが変わっていないことを確かめて消す（checkRecord）ので、残ったことだけを知らせる。
+// 残ったことを出さないと、読者が、記録が残っていることに気づかない
+function keptRecordNote(ctx: Ctx, p: Pick<Resolved, 'role' | 'label'>, changed: boolean): string {
+  if (changed) return keepNote(ctx, p);
+  return `書き込む前の記録は残してあります（${basename(ctx.deps.recordDir)} フォルダの ${p.role}.json）。次に動かしたときに、変わっていないことを確かめて消します。ほかの変数を Vercel ダッシュボードで変えてから動かすと、前回の記録から変わった、と止まるので、そのときは、変えた変数を確かめてから、記録のファイルを手で消してください。`;
+}
+
 // 残っている記録があれば、判断の前に、今の一覧と比べる。
 // 変わっていなければ消して先へ進む。変わっているか、記録を読めないときは、記録を残して止まる（黙って捨てない）
 function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKeys: readonly string[]): void {
   const path = recordPath(ctx, p);
   if (!existsSync(path)) return;
   const keep = keepNote(ctx, p);
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch (e) {
-    return die(`${p.label}の、書き込む前の記録を開けませんでした${kindOf(e)}。`, keep);
-  }
+  const text = fsOrDie(() => readFileSync(path, 'utf8'), (kind) => `${p.label}の、書き込む前の記録を開けませんでした${kind}。`, keep);
   const rec = parseRecord(text, p.id);
   if (!rec.ok) return die(`${p.label}: ${rec.reason}`, keep);
   const changed = diffUntouched(rec.envs, list, ownKeys);
@@ -468,27 +502,27 @@ function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKey
   deleteRecord(ctx, p);
 }
 
-// 先に書いたプロジェクトがあるときは、次のプロジェクトを、処理の直前に読み直して、最初の判断と同じかを確かめる。
-// 最初の判断は、先のプロジェクトへの書き込みが終わる前に作った物で、時間がたつと古くなる。
+// 書く直前に、プロジェクトを読み直して、最初に読んだときと同じかを確かめる（読み直す場合は main の needsRecheck）。
+// 最初の読み取りは、先のプロジェクトへの書き込みが終わる前に作った物で、時間がたつと古くなる。
 // 特に、決めたとおりに入っていたプロジェクトは、その判断だけを根拠に書かずに済ませるので、
 // 読み直さないと、そのあいだに変数が消えても、成功と表示してしまう。
 // 違っていたら、このプロジェクトには何も書かずに止まる。読み直した一覧は、書き込みの前後の比べの「前」として使う。
-// 比べるのは、判断（planEnvs）に加えて、入れる変数の行そのもの（ID・値・入れる先・更新時刻）。
-// 判断だけだと、別の人が、本番の入れる変数を、目標と別の値に変えても、同じ「値が違います」の判断になり、そのまま上書きするため。値は比べるだけで、出さない
+// 比べるのは、入れる変数の行そのもの（ID・種類・入れる先・値・更新時刻など。diffOwnRows）。判断（planEnvs）は、その行だけを入力にするので、
+// 行が同じなら判断も同じになり、判断を重ねて比べる必要は無い。
+// 判断だけを比べると、別の人が、本番の入れる変数を、目標と別の値に変えても、同じ「値が違います」の判断になり、そのまま上書きするため。値は比べるだけで、出さない
 function recheck(ctx: Ctx, scope: string, p: Ready, written: readonly string[]): Ready {
+  // 先に書いたプロジェクトが無いこともある（書き換えるプロジェクトが最初に書かれる場合）。そのときは、書いた所が無いと分かる文にする
+  const done = written.length > 0 ? [`${written.join('・')}には、すでに書き込んで確かめてあります。`] : [];
   const fresh = attempt(() => readExisting(ctx, scope, p.id, p.wanted), '書く直前の読み直しの途中で、想定外のエラーが起きました');
   if (!fresh.ok) {
     // デモに書いた後に止まる所なので、デモは書いて確かめてあることも出す（読者が、どこまで進んだかを取り違えないため）
-    return die(fresh.reason, `${p.label}の状態を、書く直前に読み直せませんでした。${p.label}には何も書いていません。`, `${written.join('・')}には、すでに書き込んで確かめてあります。`);
+    return die(fresh.reason, `${p.label}の状態を、書く直前に読み直せませんでした。${p.label}には何も書いていません。`, ...done);
   }
-  const plan = planEnvs(p.wanted, fresh.value);
-  const planDiffers = plan.filter((d, i) => JSON.stringify(d) !== JSON.stringify(p.plan[i])).map((d) => d.key);
-  const rowDiffers = diffOwnRows(p.before, fresh.value, p.wanted.map((w) => w.key));
-  const differs = [...new Set([...planDiffers, ...rowDiffers])];
+  const differs = diffOwnRows(p.before, fresh.value, p.wanted.map((w) => w.key));
   if (differs.length > 0) {
     return die(
       `${p.label}の変数の状態が、最初に読んだときから変わっています（変わった変数: ${differs.join(', ')}）。${p.label}には何も書かずに止めました。`,
-      `${written.join('・')}には、すでに書き込んで確かめてあります。`,
+      ...done,
       '何が変わったかを Vercel ダッシュボードで確かめてから、手順 2 に戻って、いまの状態を見てください。',
     );
   }
@@ -547,21 +581,19 @@ function applyProject(ctx: Ctx, scope: string, p: Ready, rest: readonly string[]
   // 送ろうとしなかった変数（書き込みの前には決めたとおりに入っていた物）は、決めたとおりのままのはず。
   // 返事が来ていない変数は、書く前の判断のままのはず。違っていたなら、想定と違う
   // （送信に失敗した変数が、実際には別の形で入っていることもあるため）
-  const notAsWritten = decisions.filter((d) => {
-    if (!writeKeys.has(d.key) || d.action === 'keep') return false;
-    if (sent.includes(d.key)) return true;
-    return d.action !== p.plan.find((x) => x.key === d.key)?.action;
-  });
-  const ownChanged = decisions.filter((d) => !writeKeys.has(d.key) && d.action !== 'keep');
+  const kinds = decisions.map((d) => [d, classifyAfterWrite(d, p.plan, writeKeys, sent)] as const);
+  const notAsWritten = kinds.filter(([, k]) => k === 'sentWrong' || k === 'unsentChanged');
+  const ownChanged = kinds.filter(([, k]) => k === 'ownChanged').map(([d]) => d);
   if (notAsWritten.length > 0) problems.push(`${p.label}で、読み戻した結果が、入れたはずの状態と違います。`);
   if (ownChanged.length > 0) {
     problems.push(`${p.label}で、書き込みの前には決めたとおりに入っていた変数が、読み戻すと、決めたとおりでなくなっています：${ownChanged.map((d) => d.key).join(', ')}`);
   }
-  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, writeKeys, sent);
+  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, kinds);
   // 変わっていたときは必ず出す。変わっていないことは、書き込みが失敗したときだけ出す（成功したときは、最後の行に含まれる）
   if (changed.length > 0 || !wrote.ok) problems.push(changedLine);
-  // 前からあった変数が変わっていたときは、記録を残して止まる。手で消す物（フォルダとファイルの名前）を出す
-  if (problems.length > 0) die(...problems, ...(changed.length > 0 ? [keepNote(ctx, p)] : []), closing);
+  // 止まるときは、記録が残る。前からあった変数が変わっていたときは、手で消す物（フォルダとファイルの名前）を出し、
+  // 変わっていないときも、残ったことを出す（keptRecordNote）
+  if (problems.length > 0) die(...problems, keptRecordNote(ctx, p, changed.length > 0), closing);
   // 読み戻しと前後の比べが通ったので、記録は要らない
   deleteRecord(ctx, p);
   ctx.deps.log(`${p.label}に入れ、読み戻して確かめました。`);
@@ -677,9 +709,13 @@ function main(ctx: Ctx) {
   // デモに書く物が無い回（デモが全部、決めたとおりに入っている）は、最初の書き込みが本番になり、本番の書き込みが、
   // デモの確かめを経ない。この回を止める作りにしないのは、止めると、デモが正しいままのとき、本番を直す手段が無くなるため（デモを壊してから直すことになる）。
   // 先に書いたプロジェクトがあるときは、次のプロジェクトを、処理の直前に読み直して確かめる（recheck）
+  // 書き換える行があるプロジェクトは、先に書いたプロジェクトが無くても、書く直前に読み直す。
+  // 書き換えは、読んだ行の ID を指して上書きするので、最初の読み取りの後に別の人が行を変えていると、その変更を上書きして成功と出すため。
+  // 作るだけのプロジェクトは、先に書いたプロジェクトがあるときだけ読み直す（書かずに済ませる判断が古くならないように）
   const written: string[] = [];
   ready.forEach((first, i) => {
-    const p = written.length > 0 ? recheck(ctx, ids.teamId, first, written) : first;
+    const needsRecheck = written.length > 0 || first.items.some((item) => item.updateId !== undefined);
+    const p = needsRecheck ? recheck(ctx, ids.teamId, first, written) : first;
     if (applyProject(ctx, ids.teamId, p, ready.slice(i + 1).map((q) => q.label))) written.push(p.label);
   });
   // 数は、入れた物と入れる先の定義から数える（書き写すと、定義を変えたときに、この行だけ古い数を出し続ける）

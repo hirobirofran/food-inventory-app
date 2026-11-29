@@ -37,6 +37,9 @@ yarn-error.log*
 # vercel
 .vercel
 
+# npm run vercel:env-wif が、書き込む前の変数の一覧を残すフォルダ（変数の ID・プロジェクトの ID を含むため、リポジトリに入れない）
+/.vercel-env-wif-records/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts

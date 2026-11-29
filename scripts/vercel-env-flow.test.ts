@@ -1,17 +1,32 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execute, type Run } from './vercel-env-flow';
 
 // 本文のファイルを書く所が失敗したときの動きを確かめるため、writeFileSync を、指定した回で失敗させられる物に差し替える。
 // 本物のファイル操作の失敗（ディスクの空き、他のプロセスによるロック）は、テストでは起こせないため
-const fsFault = vi.hoisted(() => ({ failAt: -1, count: 0 }));
+// 数えるのは、Vercel に送る本文（body.json）の書き込みだけ。書き込む前の記録のファイルは数えない
+// （数えると、記録を足したことで、何件目で失敗させるかの指定がずれるため）。
+// 一時フォルダ（vercel-env- で始まる）を消せない場合と、記録のファイルを書けない場合は、別の旗で起こす
+const fsFault = vi.hoisted(() => ({ failAt: -1, count: 0, rmFails: false, recordWriteFails: false }));
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    rmSync: (...args: Parameters<typeof actual.rmSync>) => {
+      if (fsFault.rmFails && String(args[0]).includes('vercel-env-')) {
+        // 本物は片付けてから、消せなかったことにする（テストが一時フォルダを残さないため）
+        actual.rmSync(...args);
+        throw Object.assign(new Error("EPERM: operation not permitted, rmdir 'C:\Users\fake-os-user\AppData\Local\Temp\vercel-env-x'"), { code: 'EPERM' });
+      }
+      return actual.rmSync(...args);
+    },
     writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => {
-      if (fsFault.failAt === fsFault.count++) {
+      if (fsFault.recordWriteFails && String(args[0]).endsWith('.json.tmp')) {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }
+      if (String(args[0]).endsWith('body.json') && fsFault.failAt === fsFault.count++) {
         // 実際の Node のエラーと同じく、本文に、ユーザー名を含むパスが入る
         throw Object.assign(new Error("EPERM: operation not permitted, open 'C:\\Users\\fake-os-user\\AppData\\Local\\Temp\\vercel-env-x\\body.json'"), { code: 'EPERM' });
       }
@@ -22,6 +37,13 @@ vi.mock('node:fs', async (importOriginal) => {
 beforeEach(() => {
   fsFault.failAt = -1;
   fsFault.count = 0;
+  fsFault.rmFails = false;
+  fsFault.recordWriteFails = false;
+});
+// 書き込む前の記録を置くフォルダ。テストごとに別の一時フォルダにし、本物のリポジトリのフォルダには置かない
+const recordDirs: string[] = [];
+afterAll(() => {
+  for (const d of recordDirs) rmSync(d, { recursive: true, force: true });
 });
 
 // 外のコマンド（vercel と gcloud）を、状態を持つ作り物に差し替えて、流れの全体を動かす。
@@ -31,6 +53,7 @@ const IDS = {
   GCP_PROJECT_ID: 'fake-gcp-project',
   APP_SA_EMAIL: 'fake-app-sa@fake-gcp-project.iam.gserviceaccount.com',
   VERCEL_TEAM_SLUG: 'fake-team',
+  VERCEL_TEAM_ID: 'fake-team-id',
   VERCEL_PROD_PROJECT: 'fake-prod-app',
   VERCEL_DEMO_PROJECT: 'fake-demo-app',
 };
@@ -43,9 +66,13 @@ const VALUES: Record<string, string> = {
 };
 
 type Stored = { id: string; key: string; value: string; type: string; visibility: string; target: string[]; updatedAt: number };
-type Call = { cmd: string; args: string[]; body?: Record<string, unknown> };
+type Call = { cmd: string; args: string[]; body?: Record<string, unknown>; recordExisted?: boolean };
 // unexpected は、返事の形が想定と違い（failed の中身が null）、ファイル操作でも Stop でもない例外が出る場合
-type PostFailure = 'exit' | 'error-body' | 'failed-list' | 'unexpected';
+// not-json は、コマンドは成功したが、返事が JSON でない場合。null-reply は、返事が JSON の null の場合
+type PostFailure = 'exit' | 'error-body' | 'failed-list' | 'unexpected' | 'not-json' | 'null-reply';
+// プロジェクトの ID は、名前の前に prj_ を付けた物にする。名前と ID を、呼び出しの中で取り違えると、作り物が知らない呼び出しで落ちる
+const idOf = (name: string) => `prj_${name}`;
+const nameOf = (id: string) => id.replace(/^prj_/, '');
 
 type Options = {
   // プロジェクト名 → 入っている変数。省くと、前からある無関係な変数だけ
@@ -78,6 +105,21 @@ type Options = {
   // アプリの SA の許可の一覧。省くと、実際の入れる先と同じ相手だけが入った一覧
   policy?: unknown;
   failPolicyRead?: boolean;
+  // 書き込む前の記録を置くフォルダ。省くと、新しい一時フォルダ。前の実行の記録を残したまま動かすときに渡す
+  recordDir?: string;
+  // プロジェクト名 → 持ち主のチームの ID。省くと、VERCEL_TEAM_ID と同じ
+  owners?: Record<string, string>;
+  // 書き込みの呼び出し（失敗を含む）の直後に、作り物の状態を書き換える。N 件目（0 始まり）を渡す。
+  // 書き込みのあいだに、別の人が変数を変えた場合を作るため
+  afterPost?: (state: Record<string, Stored[]>, index: number) => void;
+  // 1 件でも書き込んだ後の、一覧の読み取り、または値の復号で、コマンドが失敗でなく例外を投げる（想定外の例外）
+  throwReadAfterWrite?: 'list' | 'decrypt';
+  // vercel whoami の標準出力。省くと、利用者の名前が 1 行
+  whoamiOut?: string;
+  // gcloud が返すプロジェクトの番号。省くと、数字だけの作り物
+  projectNumberReply?: string;
+  // 名前からプロジェクトを引く呼び出しの返事（JSON の文字列）。省くと、ID と持ち主のチームの ID を返す
+  lookupReply?: string;
 };
 
 // 実物の許可の一覧と同じ形（Terraform が作る相手）。名前は作り物
@@ -99,6 +141,8 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
   const out: string[] = [];
   const err: string[] = [];
   const state: Record<string, Stored[]> = {};
+  const recordDir = options.recordDir ?? mkdtempSync(join(tmpdir(), 'fake-rec-'));
+  if (!options.recordDir) recordDirs.push(recordDir);
   const initial = options.projects ?? { [IDS.VERCEL_DEMO_PROJECT]: [other(1)], [IDS.VERCEL_PROD_PROJECT]: [other(1)] };
   for (const [name, list] of Object.entries(initial)) state[name] = list.map((e) => ({ ...e, target: [...e.target] }));
   let posts = 0;
@@ -109,42 +153,63 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
     const call: Call = { cmd, args };
     calls.push(call);
     if (args[0] === '--version') return options.versionFails ? ng('Error: fake not found') : ok('fake 1.0\n');
-    if (cmd === 'vercel' && args[0] === 'whoami') return options.whoamiFails ? ng(options.whoamiFails) : ok('fake-user\n');
+    if (cmd === 'vercel' && args[0] === 'whoami') return options.whoamiFails ? ng(options.whoamiFails) : ok(options.whoamiOut ?? 'fake-user\n');
     if (cmd === 'vercel' && args[0] === 'api') {
       const path = args[1];
-      const m = /^\/v10\/projects\/([^/]+)\/env$/.exec(path);
+      const scope = args[args.indexOf('--scope') + 1];
+      // 名前からプロジェクトを引く。ID を知る前なので、名前と、チームの slug で指す
+      const lookup = /^\/v9\/projects\/([^/]+)$/.exec(path);
+      if (lookup) {
+        if (scope !== IDS.VERCEL_TEAM_SLUG) throw new Error('作り物が知らない呼び出し: プロジェクトを引くときは、チームの slug で指す');
+        if (options.lookupReply !== undefined) return ok(options.lookupReply);
+        if (!(lookup[1] in state)) return ng('Error: fake project not found');
+        return ok(JSON.stringify({ id: idOf(lookup[1]), name: lookup[1], accountId: options.owners?.[lookup[1]] ?? IDS.VERCEL_TEAM_ID }));
+      }
+      // 変数の読み書きは、プロジェクトの ID と、チームの ID だけで指す。名前や slug で来たら、作り物が知らない呼び出しにする
+      const m = /^\/v10\/projects\/(prj_[^/]+)\/env$/.exec(path);
       const post = args.includes('-X');
+      if ((m || /^\/v1\/projects\/prj_/.test(path)) && scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 変数の読み書きは、チームの ID で指す');
       if (m && post) {
         // 本文は、呼び出しの時点で、作業のフォルダから読む（呼び出しの後には消える）
         const body = JSON.parse(readFileSync(join(opts.cwd as string, args[args.indexOf('--input') + 1]), 'utf8'));
         call.body = body;
         const index = posts++;
-        if (options.failPostAt?.index === index) {
-          if (options.failPostAt.mode === 'exit') return ng('Error: fake post failure');
-          if (options.failPostAt.mode === 'error-body') return ok(JSON.stringify({ error: { code: 'fake' } }));
-          if (options.failPostAt.mode === 'unexpected') return ok(JSON.stringify({ failed: [null] }));
-          return ok(JSON.stringify({ failed: [{ error: { key: body.key, code: 'fake_code', value: 'x' } }] }));
-        }
-        const list = state[m[1]];
-        if (options.dropStored?.includes(body.key as string)) return ok(JSON.stringify({ created: {}, failed: [] }));
-        const visibility = options.storedVisibility ?? (body.visibility as string);
-        list.push({ id: `id-new-${index}`, key: body.key as string, value: body.value as string, type: body.type as string, visibility, target: body.target as string[], updatedAt: 3 });
-        if (options.touchOtherOnPost) list[0].updatedAt += 1;
-        return ok(JSON.stringify({ created: {}, failed: [] }));
+        const result = ((): Run => {
+          if (options.failPostAt?.index === index) {
+            if (options.failPostAt.mode === 'exit') return ng('Error: fake post failure');
+            if (options.failPostAt.mode === 'error-body') return ok(JSON.stringify({ error: { code: 'fake' } }));
+            if (options.failPostAt.mode === 'unexpected') return ok(JSON.stringify({ failed: [null] }));
+            if (options.failPostAt.mode === 'not-json') return ok('<html>fake gateway page</html>');
+            if (options.failPostAt.mode === 'null-reply') return ok('null');
+            return ok(JSON.stringify({ failed: [{ error: { key: body.key, code: 'fake_code', value: 'x' } }] }));
+          }
+          const list = state[nameOf(m[1])];
+          if (options.dropStored?.includes(body.key as string)) return ok(JSON.stringify({ created: {}, failed: [] }));
+          const visibility = options.storedVisibility ?? (body.visibility as string);
+          list.push({ id: `id-new-${index}`, key: body.key as string, value: body.value as string, type: body.type as string, visibility, target: body.target as string[], updatedAt: 3 });
+          if (options.touchOtherOnPost) list[0].updatedAt += 1;
+          return ok(JSON.stringify({ created: {}, failed: [] }));
+        })();
+        // 本文を送る時点で、書き込む前の記録が既にあるかを残す
+        call.recordExisted = existsSync(join(recordDir, `${nameOf(m[1]) === IDS.VERCEL_PROD_PROJECT ? 'prod' : 'demo'}.json`));
+        options.afterPost?.(state, index);
+        return result;
       }
       if (m) {
+        if (posts > 0 && options.throwReadAfterWrite === 'list') throw new TypeError('fake unexpected');
         if (posts > 0 && options.failReadAfterWrite === 'list') return ng('Error: fake read failure');
-        return ok(JSON.stringify({ envs: state[m[1]].map((e) => ({ ...e, value: 'ciphertext' })) }));
+        return ok(JSON.stringify({ envs: state[nameOf(m[1])].map((e) => ({ ...e, value: 'ciphertext' })) }));
       }
-      const d = /^\/v1\/projects\/([^/]+)\/env\/([^/]+)$/.exec(path);
+      const d = /^\/v1\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
       if (d) {
+        if (posts > 0 && options.throwReadAfterWrite === 'decrypt') throw new TypeError('fake unexpected');
         if (posts > 0 && options.failReadAfterWrite === 'decrypt') return ng('Error: fake decrypt failure');
         if (options.decryptReply !== undefined) return ok(options.decryptReply);
-        return ok(JSON.stringify({ value: state[d[1]].find((e) => e.id === d[2])?.value }));
+        return ok(JSON.stringify({ value: state[nameOf(d[1])].find((e) => e.id === d[2])?.value }));
       }
     }
     if (cmd === 'gcloud' && args[0] === 'auth') return ok(options.accountList ?? 'fake@example.invalid\n');
-    if (cmd === 'gcloud' && args[0] === 'projects') return ok(`${PROJECT_NUMBER}\n`);
+    if (cmd === 'gcloud' && args[0] === 'projects') return ok(`${options.projectNumberReply ?? PROJECT_NUMBER}\n`);
     if (cmd === 'gcloud' && args[1] === 'service-accounts') {
       if (options.policyFails) return ng(options.policyFails);
       if (options.failPolicyRead) return ng('Error: fake policy failure');
@@ -158,12 +223,12 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
     throw new Error(`作り物が知らない呼び出し: ${cmd} ${args[0]}`);
   };
 
-  const exitCode = execute({ run, env: { ...IDS, ...envOver }, argv, log: (l) => out.push(l), error: (l) => err.push(l) });
+  const exitCode = execute({ recordDir, run, env: { ...IDS, ...envOver }, argv, log: (l) => out.push(l), error: (l) => err.push(l) });
   const posted = calls.filter((c) => c.body);
-  return { exitCode, calls, posted, out, err, state };
+  return { exitCode, calls, posted, out, err, state, recordDir };
 }
 
-const projectOf = (c: Call) => c.args[1].split('/')[3];
+const projectOf = (c: Call) => nameOf(c.args[1].split('/')[3]);
 const postsTo = (r: { posted: Call[] }, name: string) => r.posted.filter((c) => projectOf(c) === name);
 // 呼び出しを、順番が読める短い文字列にする。変数 1 件ごとの値の復号は、順番の確かめに要らないので除く
 const sequence = (calls: Call[]) =>
@@ -185,6 +250,8 @@ describe('流れ: 成功', () => {
       `GET list ${prod}`,
       ...KEYS.map((k) => `POST ${demo} ${k}`),
       `GET list ${demo}`,
+      // 先にデモへ書いたので、本番は、処理の直前に読み直す
+      `GET list ${prod}`,
       ...KEYS.map((k) => `POST ${prod} ${k}`),
       `GET list ${prod}`,
     ]);
@@ -192,9 +259,9 @@ describe('流れ: 成功', () => {
       ...KEYS.map((k) => ({ key: k, value: VALUES[k], type: 'encrypted', visibility: 'config', target: ['production', 'preview'] })),
       ...KEYS.map((k) => ({ key: k, value: VALUES[k], type: 'encrypted', visibility: 'config', target: ['production'] })),
     ]);
-    // 送り先と、送り方（チームの指定、POST、本文のファイル）
+    // 送り先と、送り方（チームとプロジェクトを ID で指す、POST、本文のファイル）
     for (const c of r.posted) {
-      expect(c.args).toEqual(['api', `/v10/projects/${projectOf(c)}/env`, '--scope', IDS.VERCEL_TEAM_SLUG, '-X', 'POST', '--input', 'body.json']);
+      expect(c.args).toEqual(['api', `/v10/projects/${idOf(projectOf(c))}/env`, '--scope', IDS.VERCEL_TEAM_ID, '-X', 'POST', '--input', 'body.json']);
     }
     expect(r.out.at(-1)).toContain('3 つの変数が、3 か所に Config で入っています');
   });
@@ -521,5 +588,337 @@ describe('流れ: プールとプロバイダの状態', () => {
     const ok = JSON.stringify({ state: 'ACTIVE', disabled: false });
     const r = harness({ projects: settled, poolReply: ok, providerReply: ok });
     expect(r.exitCode).toBe(0);
+  });
+});
+
+const vercelApi = (calls: Call[]) => calls.filter((c) => c.cmd === 'vercel' && c.args[0] === 'api');
+// 変数の読み書き（一覧、値の復号、作成）。名前からプロジェクトを引く呼び出しは含まない
+const envCalls = (calls: Call[]) => vercelApi(calls).filter((c) => !c.args[1].startsWith('/v9/'));
+
+describe('流れ: 照合した相手を、ID で指して読み書きする', () => {
+  it('名前から 1 回ずつ引き、以降の読み書きは、プロジェクトの ID とチームの ID だけで指す（名前と slug は載せない）', () => {
+    const r = harness({}, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    const lookups = vercelApi(r.calls).filter((c) => c.args[1].startsWith('/v9/'));
+    expect(lookups.map((c) => c.args)).toEqual([
+      ['api', `/v9/projects/${demo}`, '--scope', IDS.VERCEL_TEAM_SLUG],
+      ['api', `/v9/projects/${prod}`, '--scope', IDS.VERCEL_TEAM_SLUG],
+    ]);
+    // 引くのは、変数を 1 つも読む前
+    expect(vercelApi(r.calls).slice(0, 2)).toEqual(lookups);
+    expect(envCalls(r.calls).length).toBeGreaterThan(0);
+    for (const c of envCalls(r.calls)) {
+      // 作り物の ID は名前を含むので、名前そのものがパスの区切りとして載っていないことを見る
+      expect(c.args[1]).not.toMatch(new RegExp(`/projects/(${demo}|${prod})/`));
+      expect(c.args).not.toContain(IDS.VERCEL_TEAM_SLUG);
+      expect(c.args[c.args.indexOf('--scope') + 1]).toBe(IDS.VERCEL_TEAM_ID);
+      expect(c.args[1]).toMatch(/^\/v(10|1)\/projects\/prj_/);
+    }
+  });
+
+  const stops: [string, Options, Record<string, string | undefined>][] = [
+    ['本番の持ち主のチームが、VERCEL_TEAM_ID と違う', { owners: { [prod]: 'fake-other-team-id' } }, {}],
+    ['デモの持ち主のチームが、VERCEL_TEAM_ID と違う', { owners: { [demo]: 'fake-other-team-id' } }, {}],
+    ['VERCEL_TEAM_ID が作り物（どのプロジェクトの持ち主とも違う）', {}, { VERCEL_TEAM_ID: 'fake-wrong-team-id' }],
+    ['引く呼び出しの返事に、ID の項目が無い', { lookupReply: JSON.stringify({ name: prod }) }, {}],
+    ['引く呼び出しの返事の、持ち主のチームの ID が、想定の形でない', { lookupReply: JSON.stringify({ id: 'prj_x', accountId: 'a/b' }) }, {}],
+    ['引く呼び出しの返事の、プロジェクトの ID が、想定の形でない（パスを変える文字を含む）', { lookupReply: JSON.stringify({ id: 'prj_x/../y', accountId: IDS.VERCEL_TEAM_ID }) }, {}],
+    ['引く呼び出しの返事が null', { lookupReply: 'null' }, {}],
+  ];
+  for (const [label, options, over] of stops) {
+    for (const argv of [[], ['--apply']]) {
+      it(`${label}: ${argv.length === 0 ? '引数なし' : '--apply'} でも、変数を 1 回も読まず・書かずに、失敗で終わる`, () => {
+        const r = harness(options, argv, over);
+        expect(r.exitCode).toBe(1);
+        expect(envCalls(r.calls)).toHaveLength(0);
+        expect(r.posted).toHaveLength(0);
+        const text = r.err.join('\n');
+        for (const v of ['fake-other-team-id', 'fake-wrong-team-id', IDS.VERCEL_TEAM_ID, 'prj_']) expect(text).not.toContain(v);
+      });
+    }
+  }
+
+  it('持ち主のチームが違うときは、VERCEL_TEAM_ID を確かめるよう分かる文で止まる', () => {
+    const r = harness({ owners: { [prod]: 'fake-other-team-id' } });
+    expect(r.err.join('\n')).toContain('VERCEL_TEAM_ID');
+  });
+
+  it('VERCEL_TEAM_ID が無い: 外のコマンドを呼ばずに失敗で終わる', () => {
+    const r = harness({}, [], { VERCEL_TEAM_ID: undefined });
+    expect(r.exitCode).toBe(1);
+    expect(r.calls).toHaveLength(0);
+  });
+
+  it('名前を引く呼び出しの返事が JSON でないときは、どの呼び出しかを添える', () => {
+    const r = harness({ lookupReply: '<html>fake</html>' });
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('名前から Vercel で引けませんでした');
+    expect(text).toContain('JSON として読めませんでした');
+  });
+});
+
+describe('流れ: 書き込む前の記録', () => {
+  const files = (dir: string) => readdirSync(dir);
+
+  it('最初の 1 件を送る前に、プロジェクトごとに記録を残し、読み戻しが通ったら消す', () => {
+    const r = harness({}, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    // 全部の書き込みの呼び出しで、そのプロジェクトの記録が既にある
+    expect(r.posted.map((c) => c.recordExisted)).toEqual([true, true, true, true, true, true]);
+    expect(files(r.recordDir)).toEqual([]);
+  });
+
+  it('記録に値を含めず、前後の比べに使う項目だけを持つ', () => {
+    let seen = '';
+    harness({ afterPost: () => { seen ||= readFileSync(join(recordDirs.at(-1) as string, 'demo.json'), 'utf8'); } }, ['--apply']);
+    const rec = JSON.parse(seen) as { projectId: string; envs: Record<string, unknown>[] };
+    expect(rec.projectId).toBe(idOf(demo));
+    expect(rec.envs.length).toBeGreaterThan(0);
+    for (const e of rec.envs) expect(Object.keys(e)).not.toContain('value');
+    expect(seen).not.toContain(PROJECT_NUMBER);
+  });
+
+  it('書き込みが途中で止まったら、記録は残る。次の実行で、変わっていなければ、そう出して消して先へ進む', () => {
+    const first = harness({ failPostAt: { index: 1, mode: 'exit' } }, ['--apply']);
+    expect(first.exitCode).toBe(1);
+    expect(files(first.recordDir)).toEqual(['demo.json']);
+    const second = harness({ projects: first.state, recordDir: first.recordDir });
+    expect(second.exitCode).toBe(0);
+    expect(second.out.join('\n')).toContain('前からあった変数に変わりはありませんでした');
+    expect(files(first.recordDir)).toEqual([]);
+  });
+
+  it('次の実行で、前からあった変数が変わっていたら、変わった変数の名前を出して、記録を残して止まる（--apply でも、何も書かない）', () => {
+    const first = harness({ failPostAt: { index: 1, mode: 'exit' } }, ['--apply']);
+    for (const argv of [[], ['--apply']]) {
+      const projects = structuredClone(first.state);
+      projects[demo][0].updatedAt += 1;
+      const r = harness({ projects, recordDir: first.recordDir }, argv);
+      expect(r.exitCode).toBe(1);
+      expect(r.posted).toHaveLength(0);
+      expect(r.err.join('\n')).toContain('FAKE_OTHER_1');
+      expect(files(first.recordDir)).toEqual(['demo.json']);
+    }
+  });
+
+  it('読み戻しが失敗したときも、記録は残り、後から動かすよう案内する。次の実行で比べて消す', () => {
+    const first = harness({ failReadAfterWrite: 'list' }, ['--apply']);
+    expect(first.exitCode).toBe(1);
+    const text = first.err.join('\n');
+    expect(text).toContain('確かめられていません');
+    expect(text).toContain('もう一度動かしてください');
+    expect(text).toContain('書き込む前の記録');
+    expect(files(first.recordDir)).toEqual(['demo.json']);
+    const second = harness({ projects: first.state, recordDir: first.recordDir });
+    expect(second.exitCode).toBe(0);
+    expect(files(first.recordDir)).toEqual([]);
+  });
+
+  const broken: [string, string][] = [
+    ['JSON でない', 'not json'],
+    ['形が違う', JSON.stringify({ version: 1, projectId: idOf(demo), envs: 'x' })],
+    ['別のプロジェクトの物', JSON.stringify({ version: 1, projectId: 'prj_other', label: 'x', envs: [] })],
+    ['行の形が違う', JSON.stringify({ version: 1, projectId: idOf(demo), label: 'x', envs: [null] })],
+  ];
+  for (const [label, text] of broken) {
+    it(`記録を読めない（${label}）: 黙って捨てず、記録を残して、何も書かずに止まる`, () => {
+      const dir = mkdtempSync(join(tmpdir(), 'fake-rec-'));
+      recordDirs.push(dir);
+      writeFileSync(join(dir, 'demo.json'), text);
+      const r = harness({ recordDir: dir }, ['--apply']);
+      expect(r.exitCode).toBe(1);
+      expect(r.posted).toHaveLength(0);
+      expect(r.err.join('\n')).toContain('書き込む前の記録を読めません');
+      expect(readFileSync(join(dir, 'demo.json'), 'utf8')).toBe(text);
+    });
+  }
+
+  it('記録を保存できない: 1 件も送らずに、失敗で終わる。パスは出ない', () => {
+    fsFault.recordWriteFails = true;
+    const r = harness({}, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.posted).toHaveLength(0);
+    const text = r.err.join('\n');
+    expect(text).toContain('書き込む前の記録を保存できませんでした（ENOSPC）');
+    expect(text).not.toContain('fake-rec-');
+  });
+
+  it('何も書かないとき（全部入っている）: 記録を作らない', () => {
+    const r = harness({ projects: settled }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(files(r.recordDir)).toEqual([]);
+  });
+});
+
+describe('流れ: 先に書いたプロジェクトがあるときは、次を直前に読み直す', () => {
+  const prodSettledDemoEmpty = { [demo]: [other(1)], [prod]: withOwn(['production']) };
+
+  it('デモに書いているあいだに、本番の入っていた変数が消えた: 本番には何も書かずに、状態が変わったと分かる文で、失敗で終わる', () => {
+    const r = harness(
+      {
+        projects: prodSettledDemoEmpty,
+        afterPost: (state, i) => {
+          if (i === 2) state[prod] = state[prod].filter((e) => e.key !== KEYS[1]);
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    const text = r.err.join('\n');
+    expect(text).toContain('最初に読んだときから変わっています');
+    expect(text).toContain(KEYS[1]);
+    expect(text).toContain('本番には何も書かずに止めました');
+    expect(r.out.join('\n')).not.toContain('3 つの変数が');
+  });
+
+  it('デモに書いているあいだに、本番の変数の中身が変わった: 本番には何も書かずに、失敗で終わる', () => {
+    const r = harness(
+      {
+        projects: prodSettledDemoEmpty,
+        afterPost: (state, i) => {
+          if (i === 2) state[prod] = state[prod].map((e) => (e.key === KEYS[0] ? { ...e, value: 'different' } : e));
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    expect(r.err.join('\n')).toContain('最初に読んだときから変わっています');
+  });
+
+  it('デモに書いているあいだに、本番は変わらなかった: 本番は読み直しの後、そのまま「書かずに済ませた」で成功で終わる', () => {
+    const r = harness({ projects: prodSettledDemoEmpty }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(sequence(r.calls)).toEqual([
+      `GET list ${demo}`,
+      `GET list ${prod}`,
+      ...KEYS.map((k) => `POST ${demo} ${k}`),
+      `GET list ${demo}`,
+      `GET list ${prod}`,
+    ]);
+    expect(r.out.join('\n')).toContain('書かずに済ませました');
+  });
+
+  it('デモに何も書いていないとき: 本番の読み直しの呼び出しが無い', () => {
+    const r = harness({ projects: { [demo]: withOwn(['production', 'preview']), [prod]: [other(1)] } }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(sequence(r.calls)).toEqual([`GET list ${demo}`, `GET list ${prod}`, ...KEYS.map((k) => `POST ${prod} ${k}`), `GET list ${prod}`]);
+  });
+});
+
+describe('流れ: 書き込みの後の読み戻しで見落とさない異常', () => {
+  const demoWithFirst = { [demo]: [other(1), own(KEYS[0], ['production', 'preview'])], [prod]: [other(1)] };
+
+  it('書き込みが途中で失敗した後、前から決めたとおりに入っていた変数が消えていた: 異常として出し、書いていないとは言わない', () => {
+    const r = harness(
+      {
+        projects: demoWithFirst,
+        failPostAt: { index: 0, mode: 'exit' },
+        afterPost: (state) => {
+          state[demo] = state[demo].filter((e) => e.key !== KEYS[0]);
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain(`書き込みの前には決めたとおりに入っていた変数が、読み戻すと、決めたとおりでなくなっています：${KEYS[0]}`);
+    const line = r.out.filter((l) => l.startsWith(KEYS[0] + '（デモ')).at(-1) ?? '';
+    expect(line).toContain('書き込みの前には決めたとおりに入っていたが、読み戻すと入っていない');
+    expect(line).not.toContain('書き込みが途中で止まった');
+  });
+
+  it('書き込みが途中で失敗した後、前から決めたとおりに入っていた変数の中身が変わっていた: 異常として出す', () => {
+    const r = harness(
+      {
+        projects: demoWithFirst,
+        failPostAt: { index: 0, mode: 'exit' },
+        afterPost: (state) => {
+          state[demo] = state[demo].map((e) => (e.key === KEYS[0] ? { ...e, value: 'different' } : e));
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('決めたとおりでなくなっています');
+  });
+
+  it('送信に失敗した変数が、別の形（Secret）で入っていた: 入れたはずの状態と違うと出す', () => {
+    const r = harness(
+      {
+        failPostAt: { index: 0, mode: 'exit' },
+        afterPost: (state) => {
+          state[demo].push({ ...own(KEYS[0], ['production', 'preview']), visibility: 'secret' });
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('読み戻した結果が、入れたはずの状態と違います');
+  });
+});
+
+describe('流れ: 想定外の返事・例外', () => {
+  it('作成の返事が JSON の null: 成功と扱わず、1 件目で止まり、読み戻して比べて、本番には書かない', () => {
+    const r = harness({ failPostAt: { index: 0, mode: 'null-reply' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, demo)).toHaveLength(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    expect(r.err.join('\n')).toContain('返事の形が想定と違います');
+  });
+
+  it('作成の返事が JSON として読めない: 書き込めたか分からないと出し、読み戻して比べて、本番には書かない', () => {
+    const r = harness({ failPostAt: { index: 0, mode: 'not-json' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, demo)).toHaveLength(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    const text = r.err.join('\n');
+    expect(text).toContain('書き込めたかどうかは、この返事からは分かりません');
+    expect(text).toContain('JSON として読めませんでした');
+    expect(text).toContain('読み戻して比べた限り');
+  });
+
+  for (const where of ['list', 'decrypt'] as const) {
+    it(`書き込みの後の読み戻し（${where}）の途中で想定外の例外: スタックで落ちず、書いたが確かめられていないと出して、本番には書かない`, () => {
+      const r = harness({ throwReadAfterWrite: where }, ['--apply']);
+      expect(r.exitCode).toBe(1);
+      expect(postsTo(r, prod)).toHaveLength(0);
+      const text = r.err.join('\n');
+      expect(text).toContain('想定外のエラーが起きました（TypeError）');
+      expect(text).toContain('確かめられていません');
+      expect(text).not.toMatch(/\bat \S+ \(/);
+    });
+  }
+
+  it('同じ名前の変数が 2 件以上ある: 値を復号せず、食い違いとして止まる', () => {
+    const dup = [other(1), { ...own(KEYS[0], ['production']), id: 'id-dup-1' }, { ...own(KEYS[0], ['production']), id: 'id-dup-2' }];
+    const r = harness({ projects: { [demo]: dup, [prod]: [other(1)] }, decryptReply: JSON.stringify({}) });
+    expect(r.exitCode).toBe(1);
+    expect(envCalls(r.calls).filter((c) => c.args[1].includes('/env/id-dup-'))).toHaveLength(0);
+    expect(r.out.join('\n')).toContain('同じ名前の変数が 2 件以上あります');
+  });
+
+  it('プロジェクトの番号の形が違う: 固定の文を、伏せ字に変えずに出す', () => {
+    const r = harness({ projectNumberReply: 'の' });
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('GCP のプロジェクトの番号の形が想定と違います。');
+  });
+
+  it('vercel whoami が返した利用者の名前は、後のエラーに混ざっても伏せる', () => {
+    const r = harness({ whoamiOut: 'fake-vercel-user\n\n', policyFails: 'Error: denied for fake-vercel-user' });
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('***');
+    expect(text).not.toContain('fake-vercel-user');
+  });
+
+  it('一時フォルダを消せない: 書き込みの結果は隠さず、消せなかったことだけを、パスを出さずに知らせる', () => {
+    fsFault.rmFails = true;
+    const r = harness({}, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    const text = r.err.join('\n');
+    expect(text).toContain('vercel-env- で始まるフォルダ');
+    expect(text).not.toContain('fake-os-user');
   });
 });

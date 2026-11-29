@@ -111,7 +111,7 @@ export function diffUntouched(
   return [...changed];
 }
 
-// 本番とデモに同じ名前が書かれていると、デモ用の書き込み（Preview を含む）が本番に入り、本番の Preview に残る。
+// 本番とデモに同じ名前が書かれていると、デモ用の書き込みが本番に入ってしまう。
 // 書いた後では戻せないので、Vercel を読む前に、名前の比べだけで止める（scripts/seed-guard.ts と同じ考え方）。
 // この比べで防げるのは、同じ名前を 2 か所に書いた場合だけ。2 つを入れ替えた場合や、別のプロジェクトの名前を書いた場合は、
 // 下の checkBorrowers が、アプリのサービスアカウントを借りられる相手の一覧と照らして止める
@@ -126,8 +126,8 @@ export function checkProjectsDiffer(prod: string, demo: string): Check {
 // 2 か所に書くと、片方だけ変えたときに、照合が実際に書く先と無関係になり、意味を失うため。
 // 並びは書く順番。デモが先なのは、Vercel には変更せずに試す方法が無く、本物の書き込みが最初の試験になるので、
 // 予想外の結果（入った種類や入れる先の形など）を、本番より先にデモで見て止めるため。
-// 本番プロジェクトの Preview には入れない。本番用プレビューは動かさず、アプリの SA を借りられる相手にも入れていないため
-// （docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
+// プロジェクトごとに入れる環境は、本番用プレビューを動かさない決まりに合わせて絞ってあり、
+// アプリの SA を借りられる相手とも揃えてある（docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
 export type ProjectRole = 'prod' | 'demo';
 export type Destination = { role: ProjectRole; label: string; environments: readonly string[] };
 export const DESTINATIONS: readonly Destination[] = [
@@ -151,7 +151,7 @@ export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
 export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
 const BORROWER_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):environment:([A-Za-z0-9_-]+)$/;
 // チームの名前の後ろ（:project:<プロジェクト>:environment:<環境>）が、BORROWER_REST と同じ形か
-const OTHER_TEAM_REST = /^[A-Za-z0-9][A-Za-z0-9._-]*:project:[A-Za-z0-9][A-Za-z0-9._-]*:environment:[A-Za-z0-9_-]+$/;
+const OTHER_TEAM_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):project:[A-Za-z0-9][A-Za-z0-9._-]*:environment:[A-Za-z0-9_-]+$/;
 
 // 許可の一覧は、gcloud が返した JSON の文字列のまま受ける。JSON でないときの扱いも、ここで決めるため
 export function checkBorrowers(
@@ -173,21 +173,23 @@ export function checkBorrowers(
   const teamBase = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:`;
   const prefix = `${teamBase}${scope.teamSlug}:project:`;
   const actual = new Set<string>();
-  let otherTeams = 0;
+  const otherTeams = new Set<string>();
   for (const member of mine.flatMap((b) => b.members as string[])) {
     const m = member.startsWith(prefix) ? BORROWER_REST.exec(member.slice(prefix.length)) : null;
+    const otherTeam = member.startsWith(teamBase) ? OTHER_TEAM_REST.exec(member.slice(teamBase.length)) : null;
     if (m) {
       actual.add(`${m[1]}:${m[2]}`);
-    } else if (member.startsWith(teamBase) && OTHER_TEAM_REST.test(member.slice(teamBase.length))) {
+    } else if (otherTeam) {
       // 番号とプールは合い、チームの名前だけが違う。VERCEL_TEAM_SLUG の書き間違いで起きる
-      otherTeams++;
+      otherTeams.add(otherTeam[1]);
     } else {
       return unreadable('想定と違う形の相手があります');
     }
   }
-  if (otherTeams > 0) {
-    // 全部がチームの名前だけの違いなら、書き間違いと分かる文で止める。一部だけなら、書き間違いと言い切れない
-    if (actual.size > 0) return unreadable('想定と違う形の相手があります');
+  if (otherTeams.size > 0) {
+    // 別のチームが 1 種類だけで、合う相手が 1 つも無いときだけ、書き間違いと分かる文で止める。
+    // 一部だけが違うときや、別のチームが 2 種類以上あるときは、書き間違いと言い切れない
+    if (actual.size > 0 || otherTeams.size > 1) return unreadable('想定と違う形の相手があります');
     return stop('VERCEL_TEAM_SLUG が、アプリのサービスアカウントを借りられる相手のチームと一致しません。VERCEL_TEAM_SLUG を確かめてください。Vercel の変数を読まずに止めます。');
   }
 
@@ -202,7 +204,7 @@ export function checkBorrowers(
 }
 
 // プールとプロバイダが、実際に使える状態か。gcloud describe の JSON の state と disabled を見る。
-// 2 つは別の項目で、state の値は ACTIVE と DELETED だけで、無効を表す値が無い（同じページの State）。
+// 2 つは別の項目で、state の値（STATE_UNSPECIFIED・ACTIVE・DELETED）に、無効を表す物は無い（下の URL のページの State）。
 // state だけを見ると、無効にされた物を通してしまう。
 // 無効にされたプールではトークンの交換ができず、プロバイダも同じ（disabled の説明は
 // https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.locations.workloadIdentityPools と、
@@ -243,6 +245,48 @@ export function envValuePath(project: string, id: string): Check<{ path: string 
   return { ok: true, path: `/v1/projects/${project}/env/${id}` };
 }
 
+// 変数の行の形を、入口で確かめて、判断に使う形にそろえる。一覧の返事と、手元の記録（下の parseRecord）の両方が通る。
+// 外から来た値を型の断言（as）だけで通すと、想定外の型（行が null、target が数値、など）が後段の判断や前後の比べまで入り、
+// そこで例外になって、書き込みの後の「確かめられていません」の案内を出す前に落ちる。入口で弾けば、案内の付いた理由で止まる。
+// ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。空の ID や重複した ID があると、
+// 別々の行が同じ鍵になり、変化を見落としうる
+const bad = (what: string) => stop(`Vercel の変数の一覧に、想定と違う形の${what}があります。確かめきれないので止めます。`);
+const isStr = (v: unknown): v is string => typeof v === 'string';
+const isStrOrNone = (v: unknown) => v === undefined || v === null || isStr(v);
+const isStrArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
+export function parseEnvRows(rows: readonly unknown[], source: 'list' | 'record' = 'list'): Check<{ envs: ExistingEnv[] }> {
+  const fail = (what: string) => (source === 'list' ? bad(what) : stop(`書き込む前の記録に、想定と違う形の${what}があります。`));
+  const seen = new Set<string>();
+  const envs: ExistingEnv[] = [];
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null || Array.isArray(row)) return fail('行');
+    const e = row as Record<string, unknown>;
+    if (!isStr(e.id) || e.id === '' || seen.has(e.id)) return fail('ID');
+    seen.add(e.id);
+    if (!isStr(e.key) || !isStr(e.type)) return fail('名前か種類');
+    if (!isStrOrNone(e.visibility) || !isStrOrNone(e.gitBranch)) return fail('項目');
+    // 文書は target を「配列か、production などの文字列」とする。項目が無い行も許す
+    if (!(e.target === undefined || e.target === null || isStr(e.target) || isStrArray(e.target))) return fail('入れる先');
+    if (!(e.customEnvironmentIds === undefined || e.customEnvironmentIds === null || isStrArray(e.customEnvironmentIds))) return fail('カスタム環境');
+    if (!(e.updatedAt === undefined || e.updatedAt === null || typeof e.updatedAt === 'number')) return fail('更新日時');
+    envs.push({
+      id: e.id,
+      key: e.key,
+      type: e.type,
+      // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
+      // 分けると、値を読める Config が、何度動かしても食い違いのままになるため
+      visibility: e.visibility ?? undefined,
+      // 文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
+      target: isStr(e.target) ? [e.target] : (e.target ?? []),
+      gitBranch: e.gitBranch ?? undefined,
+      customEnvironmentIds: e.customEnvironmentIds ?? undefined,
+      updatedAt: e.updatedAt ?? undefined,
+      // 一覧の value は、Config でも暗号文で判断に使えないので、写さない
+    });
+  }
+  return { ok: true, envs };
+}
+
 // 一覧の API の返事を、判断に使う形にそろえる。返事の形は
 // https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
 export function readEnvList(body: unknown): Check<{ envs: ExistingEnv[] }> {
@@ -260,39 +304,43 @@ export function readEnvList(body: unknown): Check<{ envs: ExistingEnv[] }> {
   if (b.pagination?.next != null) {
     return stop('Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。');
   }
-  const rows = b.envs as Record<string, unknown>[];
-  // ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。文字列でない ID が混ざると、
-  // 別々の行が同じ鍵になり、変化を見落としうる
-  if (rows.some((e) => typeof e.id !== 'string')) {
-    return stop('Vercel の変数の一覧に、想定と違う形の ID があります。確かめきれないので止めます。');
-  }
-  const envs = rows.map(
-    (e): ExistingEnv => ({
-      id: e.id as string,
-      key: e.key as string,
-      type: e.type as string,
-      // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
-      // 分けると、値を読める Config が、何度動かしても食い違いのままになるため
-      visibility: (e.visibility ?? undefined) as string | undefined,
-      // 文書は target を「配列か、production などの文字列」とする。文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
-      target: typeof e.target === 'string' ? [e.target] : ((e.target as string[] | undefined) ?? []),
-      gitBranch: e.gitBranch as string | undefined,
-      customEnvironmentIds: e.customEnvironmentIds as string[] | undefined,
-      updatedAt: e.updatedAt as number | undefined,
-      // 一覧の value は、Config でも暗号文で判断に使えないので、写さない
-    }),
-  );
-  return { ok: true, envs };
+  return parseEnvRows(b.envs);
 }
 
-// 作成の API の 201 の返事には、必ず failed がある（返事の形は
-// https://vercel.com/docs/rest-api/reference/endpoints/projects/create-one-or-more-environment-variables ）。
+// 書き込む前の一覧の記録（値を含めない）。前後の比べに使う項目だけを持つ。
+// 次の実行で、書き込みの後に確かめられなかったプロジェクトを、書き込む前と比べるため。
+// 変数の ID とプロジェクトの ID は環境固有の識別子なので、記録は .gitignore で外したフォルダに置く
+export const RECORD_VERSION = 1;
+export function buildRecord(projectId: string, label: string, envs: readonly ExistingEnv[]): string {
+  const rows = envs.map(({ id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt }) => ({
+    id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt,
+  }));
+  return JSON.stringify({ version: RECORD_VERSION, projectId, label, envs: rows });
+}
+// 読めない（壊れている、別のプロジェクトの物、形が違う）ときは、理由を付けて止める。黙って捨てない
+export function parseRecord(text: string, projectId: string): Check<{ envs: ExistingEnv[] }> {
+  const unreadable = (what: string) => stop(`書き込む前の記録を読めません（${what}）。`);
+  const parsed = parseJson(text);
+  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) return unreadable('JSON として読めない');
+  const r = parsed.value as { version?: unknown; projectId?: unknown; envs?: unknown };
+  if (r.version !== RECORD_VERSION || !Array.isArray(r.envs)) return unreadable('形が想定と違う');
+  if (r.projectId !== projectId) return unreadable('別のプロジェクトの記録');
+  const rows = parseEnvRows(r.envs, 'record');
+  return rows.ok ? rows : unreadable(rows.reason);
+}
+
+// 作成の API の 201 の返事は、failed（配列）が必須の物（返事の形は
+// https://vercel.com/docs/rest-api/reference/endpoints/projects/create-one-or-more-environment-variables の 201。
+// 文書の required は failed だけで、created は、変数 1 件の物か配列かの 2 通りで必須ではない）。
+// 文書にある形（オブジェクトで、failed が配列）だけを通し、それ以外は失敗として返す。
+// 想定外の形を成功と扱うと、書けていないのに次の変数や本番へ進むため。
 // 文書は、1 件で送ったときに 201 のまま failed に失敗が入るかを書いていない。1 件ずつ送っていても、その場合に備えて見る。
 // failed の各項目には値（error.value）も入るので、名前と理由のコードだけを返す
 export function createFailures(body: unknown): string[] {
-  const b = (body ?? {}) as { error?: unknown; failed?: unknown };
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return ['（返事の形が想定と違います）'];
+  const b = body as { error?: unknown; failed?: unknown };
   if (b.error !== undefined) return ['（返事がエラーでした）'];
-  if (!Array.isArray(b.failed)) return [];
+  if (!Array.isArray(b.failed)) return ['（返事の形が想定と違います）'];
   return b.failed.map((f: { error?: { key?: unknown; envVarKey?: unknown; code?: unknown } }) => {
     const key = f.error?.key ?? f.error?.envVarKey;
     const code = f.error?.code;

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { execute, type Run } from './vercel-env-flow';
 
 // npm run vercel:env-wif の入口。流れの本体は vercel-env-flow.ts にある。
@@ -20,7 +21,12 @@ function run(cmd: string, args: string[], opts: { cwd?: string } = {}): Run {
   };
 }
 
+// 書き込む前の一覧の記録を置くフォルダ。リポジトリ直下に置くのは、.env.local と同じく、リポジトリ直下から動かす前提（docs/SETUP.md の 9 章）で、
+// 見つけやすく、.gitignore で外せるため。名前は .gitignore と合わせる
+const RECORD_DIR_NAME = '.vercel-env-wif-records';
+
 process.exitCode = execute({
+  recordDir: join(process.cwd(), RECORD_DIR_NAME),
   run,
   env: process.env,
   argv: process.argv.slice(2),

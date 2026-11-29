@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildRecord,
   checkBorrowers as checkBorrowersText,
   checkProjectsDiffer,
   checkWifResourceUsable,
@@ -9,6 +10,7 @@ import {
   isOwnConfigShape,
   parseArgs,
   parseJson,
+  parseRecord,
   pickErrorLine,
   planEnvs,
   readEnvList,
@@ -265,11 +267,80 @@ describe('readEnvList', () => {
     expect(readEnvList({ key: 'FAKE_A' }).ok).toBe(false);
     expect(readEnvList(null).ok).toBe(false);
   });
+
+  // 想定外の形は、後段で例外になる前に、入口で理由を付けて止める
+  const badRows: [string, unknown][] = [
+    ['行が null', null],
+    ['行が配列', []],
+    ['行が文字列', 'x'],
+    ['ID が空', { ...raw, id: '' }],
+    ['key が文字列でない', { ...raw, key: 1 }],
+    ['type が文字列でない', { ...raw, type: null }],
+    ['visibility が数値', { ...raw, visibility: 1 }],
+    ['target が数値', { ...raw, target: 1 }],
+    ['target の中に数値', { ...raw, target: ['production', 1] }],
+    ['target がオブジェクト', { ...raw, target: {} }],
+    ['customEnvironmentIds が文字列', { ...raw, customEnvironmentIds: 'x' }],
+    ['gitBranch が数値', { ...raw, gitBranch: 1 }],
+    ['updatedAt が文字列', { ...raw, updatedAt: 'x' }],
+  ];
+  for (const [label, row] of badRows) {
+    it(`${label}: 例外にせず、理由を付けて止める`, () => {
+      const r = readEnvList({ envs: [row] });
+      expect(r.ok).toBe(false);
+      expect(reason(r)).toContain('想定と違う形');
+    });
+  }
+
+  it('ID が重複していると、止める（前後の比べで、片方の変化を見落とすため）', () => {
+    expect(readEnvList({ envs: [raw, { ...raw, key: 'FAKE_B' }] }).ok).toBe(false);
+  });
+
+  it('項目が無い、または null の行は、読める（visibility・gitBranch・customEnvironmentIds・updatedAt・target）', () => {
+    const r = readEnvList({ envs: [{ id: 'id-9', key: 'FAKE_Z', type: 'plain', visibility: null, gitBranch: null, customEnvironmentIds: null, updatedAt: null, target: null }] });
+    expect(r.ok && r.envs[0].target).toEqual([]);
+  });
+});
+
+describe('書き込む前の記録', () => {
+  const envs: ExistingEnv[] = [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_B', id: 'id-2', value: 'secret-fake-value' })];
+
+  it('記録に書いて読み直すと、前後の比べに使う項目が同じに戻り、値は含まれない', () => {
+    const text = buildRecord('prj_fake', 'デモ', envs);
+    expect(text).not.toContain('secret-fake-value');
+    const r = parseRecord(text, 'prj_fake');
+    expect(r.ok && diffUntouched(r.envs, envs, [])).toEqual([]);
+  });
+
+  it('記録の中身が変わっていれば、比べで差になる', () => {
+    const r = parseRecord(buildRecord('prj_fake', 'デモ', envs), 'prj_fake');
+    expect(r.ok && diffUntouched(r.envs, [envs[0], { ...envs[1], updatedAt: 99 }], [])).toEqual(['FAKE_B']);
+  });
+
+  it('別のプロジェクトの記録・壊れた記録・形が違う記録は、理由を付けて止める', () => {
+    const good = buildRecord('prj_fake', 'デモ', envs);
+    expect(reason(parseRecord(good, 'prj_other'))).toContain('別のプロジェクト');
+    expect(reason(parseRecord('not json', 'prj_fake'))).toContain('JSON');
+    expect(reason(parseRecord(JSON.stringify({ version: 2, projectId: 'prj_fake', envs: [] }), 'prj_fake'))).toContain('形');
+    expect(parseRecord(JSON.stringify({ version: 1, projectId: 'prj_fake', envs: [null] }), 'prj_fake').ok).toBe(false);
+  });
 });
 
 describe('createFailures', () => {
   it('failed が空なら、失敗は無い', () => {
     expect(createFailures({ created: [], failed: [] })).toEqual([]);
+  });
+
+  // 文書の 201 の返事は、failed（配列）が必須。それ以外の形は、成功と扱わない
+  it('文書に無い形（null・配列・文字列・項目の無い物・failed が配列でない物）は、失敗として返す', () => {
+    for (const body of [null, undefined, [], [{ failed: [] }], 'ok', 1, {}, { created: {} }, { failed: null }, { failed: 'x' }]) {
+      expect(createFailures(body)).toEqual(['（返事の形が想定と違います）']);
+    }
+  });
+
+  it('created が 1 件でも配列でも、failed が空なら、失敗は無い', () => {
+    expect(createFailures({ created: { key: 'FAKE_A' }, failed: [] })).toEqual([]);
+    expect(createFailures({ created: [{ key: 'FAKE_A' }], failed: [] })).toEqual([]);
   });
 
   it('failed の名前とコードだけを返し、値は返さない', () => {
@@ -403,6 +474,20 @@ describe('checkBorrowers', () => {
     const r = checkBorrowers(policy([...good, otherTeam]), scope, names);
     expect(r.ok).toBe(false);
     expect(reason(r)).toContain('読み解けません');
+  });
+
+  it('チームが違う相手が 2 種類以上あるときは、書き間違いと言い切らず、読み解けないとして止まる', () => {
+    const team = (t: string) => mem('fake-prod', 'production').replace('owner:fake-team:', `owner:${t}:`);
+    const r = checkBorrowers(policy([team('fake-team-a'), team('fake-team-b')]), scope, names);
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('読み解けません');
+    expect(reason(r)).not.toContain('VERCEL_TEAM_SLUG');
+  });
+
+  it('チームが違う相手が 1 種類だけなら、同じチームの相手が複数あっても、書き間違いと分かる文で止まる', () => {
+    const team = (name: string, env: string) => mem(name, env).replace('owner:fake-team:', 'owner:fake-team-a:');
+    const r = checkBorrowers(policy([team('fake-prod', 'production'), team('fake-demo', 'production'), team('fake-demo', 'preview')]), scope, names);
+    expect(reason(r)).toContain('VERCEL_TEAM_SLUG');
   });
 
   it('condition が付いていると止まる', () => {

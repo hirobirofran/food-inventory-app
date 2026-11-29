@@ -6,11 +6,13 @@ import {
   checkProjectsDiffer,
   createFailures,
   diffUntouched,
+  envValuePath,
   isOwnConfigShape,
   parseArgs,
   pickErrorLine,
   planEnvs,
   readEnvList,
+  redact,
   type Decision,
   type ExistingEnv,
   type WantedEnv,
@@ -29,9 +31,10 @@ const PROVIDER_ID = 'vercel';
 // Windows では .cmd を呼ぶためにシェル経由で起動する。引数を文字列に連結するため、通る形をここで限る
 const NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-// 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った変数の ID（readEnvList で形を確かめる）だけ。
-// 環境で決まるパス（一時フォルダ）は載せない（post を参照）
-const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()\\ ]+$/;
+// 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った変数の ID（envValuePath で形を確かめる）だけ。
+// 環境で決まるパス（一時フォルダ）は載せない（post を参照）。
+// \ と空白は、どの引数にも要らないので通さない。末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
+const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()]+$/;
 
 // 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
 // 別々に持つと、名前を足したときに片方だけ直して、有るかは確かめるが形は確かめない変数ができるため
@@ -57,18 +60,13 @@ function die(...lines: string[]): never {
   throw new Stop(lines);
 }
 
-// 識別子は、プロジェクト名やチームの slug のように画面に残したくない物なので、外のコマンドのエラーに混ざっても伏せる。
-// 伏せるのは表示の出口（末尾の catch）でまとめて行う。止める所ごとにかけると、新しく足した所で付け忘れても気づけないため。
-// 長い順に置き換える。短い識別子が長い識別子の一部だと、短いほうを先に置き換えたとき、長いほうの残りが画面に出るため
+// 伏せるのは表示の出口（末尾の catch）でまとめて行う。止める所ごとにかけると、新しく足した所で付け忘れても気づけないため
 const secretsToHide: string[] = [];
-function redact(text: string): string {
-  return [...secretsToHide].sort((a, b) => b.length - a.length).reduce((t, s) => (s ? t.split(s).join('***') : t), text);
-}
 
 function quote(arg: string): string {
   // 切ってから伏せると、識別子が切れ目をまたいだときに、残りの前半が元の文字列と一致せず伏せられない。
   // 出口の catch より先に切るので、ここだけは切る前に伏せる
-  if (!SAFE_ARG.test(arg)) die(`外のコマンドに渡せない文字が引数に含まれています（${redact(arg).slice(0, 20)}）。`);
+  if (!SAFE_ARG.test(arg)) die(`外のコマンドに渡せない文字が引数に含まれています（${redact(arg, secretsToHide).slice(0, 20)}）。`);
   return `"${arg}"`;
 }
 
@@ -123,15 +121,10 @@ function gcloudValue(args: string[], failure: string): string {
   return r.stdout.trim();
 }
 
-// failure は、どの呼び出しで止まったかを見分けるための文。既定は、どれとも言えないときの文
-function vercelJson(
-  slug: string,
-  path: string,
-  extra: string[] = [],
-  opts: { cwd?: string; failure?: string } = {},
-): unknown {
-  const r = run('vercel', ['api', path, '--scope', slug, ...extra], { cwd: opts.cwd });
-  if (!r.ok) die(opts.failure ?? 'Vercel の API の呼び出しに失敗しました。', pickErrorLine(r.stderr));
+// failure は、どの呼び出しで止まったかを見分けるための文。直す所が呼び出しごとに違うので、必ず渡す
+function vercelJson(slug: string, path: string, failure: string, extra: string[] = [], cwd?: string): unknown {
+  const r = run('vercel', ['api', path, '--scope', slug, ...extra], { cwd });
+  if (!r.ok) die(failure, pickErrorLine(r.stderr));
   try {
     return JSON.parse(r.stdout);
   } catch {
@@ -143,14 +136,18 @@ function vercelJson(
 // 全件を復号しないのは、今回の判断に要らない Secret 以外の値まで読み出さないため。
 // 入れる形でない物は、判断が値を見ずに食い違いにするので、復号しない
 function readExisting(slug: string, project: string, ownKeys: readonly string[]): ExistingEnv[] {
-  const list = readEnvList(vercelJson(slug, `/v10/projects/${project}/env`, [], { failure: 'Vercel から変数の一覧を読めませんでした。' }));
+  const list = readEnvList(vercelJson(slug, `/v10/projects/${project}/env`, 'Vercel から変数の一覧を読めませんでした。'));
   if (!list.ok) die(list.reason);
   return list.envs.map((e): ExistingEnv => {
     if (!ownKeys.includes(e.key) || !isOwnConfigShape(e)) return e;
+    const valuePath = envValuePath(project, e.id);
+    if (!valuePath.ok) die(valuePath.reason);
     // 復号だけが断られたときは、一覧の読み取りの失敗と別の文で止める。直す所（値を読む権限か、一覧か）が違うため
-    const one = vercelJson(slug, `/v1/projects/${project}/env/${e.id}`, [], {
-      failure: `${e.key} の値を、Vercel から復号して読めませんでした（変数の一覧は読めています）。`,
-    }) as { value?: unknown };
+    const one = vercelJson(
+      slug,
+      valuePath.path,
+      `${e.key} の値を、Vercel から復号して読めませんでした（変数の一覧は読めています）。`,
+    ) as { value?: unknown };
     return { ...e, value: typeof one.value === 'string' ? one.value : undefined };
   });
 }
@@ -161,9 +158,15 @@ function describeTargets(targets: readonly string[]): string {
 }
 
 // 行の意味を文書の表で引かなくても分かるよう、何をするのかを文で出す。
-// 読み戻しでは、作るはずの物が無いことを「作る」と出すと、まだ書いていないように読めるので、言い方を変える
-function report(project: Project, decisions: Decision[], phase: 'check' | 'apply' | 'readback') {
-  const createText = { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る', readback: '書いたのに入っていない' };
+// 読み戻しでは、作るはずの物が無いことを「作る」と出すと、まだ書いていないように読めるので、言い方を変える。
+// 書き込みが途中で止まった後の読み戻しでは、届かなかった物が無いのは当然なので、「書いたのに入っていない」と分ける
+function report(project: Project, decisions: Decision[], phase: 'check' | 'apply' | 'readback' | 'stopped') {
+  const createText = {
+    check: 'まだ無い。--apply を付けて動かすと作る',
+    apply: 'まだ無い。作る',
+    readback: '書いたのに入っていない',
+    stopped: '書き込みが途中で止まったので、入っていない',
+  };
   for (const d of decisions) {
     const where = `${project.label}の ${describeTargets(project.wantedTargets)}`;
     if (d.action === 'create') console.log(`${d.key}（${where}）: ${createText[phase]}`);
@@ -188,19 +191,23 @@ function post(slug: string, project: string, wanted: WantedEnv[]) {
     // 「For readable Config values, set "type": "encrypted" (or "plain") and "visibility": "config".」）、
     // 省いたときにどちらになるかは書かれていない。Secret で入ると、後から Config に変えられない（同じ文書）。
     // 作成の API のリファレンスの本文の項目には visibility が載っていないが、Vercel CLI も同じ API に visibility を送っている
-    // （https://github.com/vercel/vercel/blob/main/packages/cli/src/util/env/add-env-record.ts）。
+    // （https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/env/add-env-record.ts）。
     // 断られても、黙って無視されて Secret で入っても、デモの書き込みか読み戻しで止まり、本番には書かない
     // 1 件ずつ送る。API は配列も受けるが、vercel api は、本文が配列だと JSON の文字列に直さずに送り、
-    // API に「Invalid JSON」で断られる（2026-11-29 に、3 件を配列で送ってデモで起きた。何も書かれなかった。
-    // 直すかどうかの判定が配列を外している: https://github.com/vercel/vercel/blob/main/packages/cli/src/util/client.ts の isJSONObject）。
+    // API に「Invalid JSON」で断られる（2026-11-29 に、Vercel CLI 66.6.0 で、3 件を配列で送ってデモで起きた。何も書かれなかった。
+    // 直すかどうかの判定が配列を外している:
+    // https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/client.ts の isJSONObject）。
     // 途中の 1 件で止まっても、入った物は次の実行で「入っている」と判断され、残りだけを入れる
     for (const w of wanted) {
       const body = { key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target };
       writeFileSync(join(dir, fileName), JSON.stringify(body), { mode: 0o600 });
-      const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', fileName], {
-        cwd: dir,
-        failure: `Vercel への書き込みの呼び出しに失敗しました（${w.key}）。`,
-      });
+      const result = vercelJson(
+        slug,
+        `/v10/projects/${project}/env`,
+        `Vercel への書き込みの呼び出しに失敗しました（${w.key}）。`,
+        ['-X', 'POST', '--input', fileName],
+        dir,
+      );
       const failures = createFailures(result);
       if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
     }
@@ -296,23 +303,48 @@ function main() {
       console.log(`${p.label}は、どれも決めたとおりに入っていたので、書かずに済ませました（書いていないので、読み戻しもしていません）。`);
       return;
     }
-    post(ids.slug, p.name, toCreate);
+    // 書き込みが途中で失敗しても、すぐには止めず、読み戻しと前後の比べを済ませてから止める。
+    // 次の実行は、途中まで書いた後の状態を「前」として取り直すので、前からあった変数が変わったかは、ここでしか確かめられないため
+    let postFailure: string[] = [];
+    try {
+      post(ids.slug, p.name, toCreate);
+    } catch (e) {
+      if (!(e instanceof Stop)) throw e;
+      postFailure = e.lines;
+    }
+    const rest = projects.slice(i + 1).map((q) => q.label);
+    const restLine = rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : undefined;
 
     // 書いたつもりで入っていない・前からあった変数が変わった、を、書いた結果を読み戻して確かめる
-    const after = readExisting(ids.slug, p.name, ownKeys);
+    let after: ExistingEnv[];
+    try {
+      after = readExisting(ids.slug, p.name, ownKeys);
+    } catch (e) {
+      // 書き込みが失敗した後に読み戻しも失敗したときは、書き込みの失敗の理由を隠さず、確かめられなかったことを並べて止める
+      if (!(e instanceof Stop) || postFailure.length === 0) throw e;
+      return die(
+        ...postFailure,
+        ...e.lines,
+        `${p.label}を読み戻せなかったので、前からあった変数が変わっていないかは確かめられていません。`,
+        ...(restLine ? [restLine] : []),
+      );
+    }
     const decisions = planEnvs(p.wanted, after);
-    const problems: string[] = [];
-    if (decisions.some((d) => d.action !== 'keep')) {
+    const problems: string[] = [...postFailure];
+    if (postFailure.length > 0) {
+      report(p, decisions, 'stopped');
+    } else if (decisions.some((d) => d.action !== 'keep')) {
       problems.push(`${p.label}で、読み戻した結果が、入れたはずの状態と違います。`);
       report(p, decisions, 'readback');
     }
     const changed = diffUntouched(before[i], after, ownKeys);
     if (changed.length > 0) {
       problems.push(`${p.label}の前からあった変数が、書き込みの前後で変わっています：${changed.join(', ')}`);
+    } else if (postFailure.length > 0) {
+      problems.push(`${p.label}の前からあった変数は、読み戻して比べた限り、書き込みの前後で変わっていません。`);
     }
     if (problems.length > 0) {
-      const rest = projects.slice(i + 1).map((q) => q.label);
-      die(...problems, rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : '読み戻しの確認に失敗しました。');
+      die(...problems, restLine ?? (postFailure.length > 0 ? '書き込みの途中で止めました。' : '読み戻しの確認に失敗しました。'));
     }
     console.log(`${p.label}に入れ、読み戻して確かめました。`);
   });
@@ -324,6 +356,6 @@ try {
 } catch (e) {
   if (!(e instanceof Stop)) throw e;
   // 外のコマンドのエラーを表示するのはここだけなので、伏せるのもここでまとめて行う
-  for (const line of e.lines) console.error(redact(line));
+  for (const line of e.lines) console.error(redact(line, secretsToHide));
   process.exitCode = 1;
 }

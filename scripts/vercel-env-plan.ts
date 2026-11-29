@@ -4,7 +4,7 @@ export type ExistingEnv = {
   id: string;
   key: string;
   type: string;
-  visibility?: string | null;
+  visibility?: string;
   target: readonly string[];
   gitBranch?: string;
   customEnvironmentIds?: readonly string[];
@@ -23,11 +23,9 @@ export type Decision =
 // 文書は Config を「type が encrypted か plain で、visibility が config」とする
 // （https://vercel.com/docs/environment-variables/sensitive-environment-variables）。
 // このスクリプトが入れるのは encrypted の Config だけなので、plain の Config も、入れる形と違う物として扱う。
-// visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く。
-// 項目を省かずに null で返す行も、項目なしと同じに扱う（diffUntouched の ?? null と同じ扱い）。
-// 分けると、値を読める Config が、何度動かしても食い違いのままになるため
+// visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く
 export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): boolean {
-  return e.type === 'encrypted' && (e.visibility == null || e.visibility === 'config');
+  return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
 }
 
 // 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
@@ -113,12 +111,20 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
   return { ok: false };
 }
 
-// 変数の ID は、値を復号して読む呼び出しの API のパス（外のコマンドの引数）に載る。
-// macOS と Linux では引数の形の確かめ（vercel-env-wif.ts の quote）を通らないので、ここで確かめる。
+// 変数の ID は、Vercel の返事から取った外の値で、値を復号して読む API のパスの 1 区切りに入る。
+// / や ? を含むと、パスの区切りや問い合わせの部分が変わり、別の API を呼んでしまう。
 // 文書は ID を「string」とだけ書き、形を決めていない
 // （https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
-// そのため、URL の 1 区切りに現れる形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ
+// そのため、区切りや問い合わせの記号を含まない形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ。
+// パスを組み立てる所で確かめるのは、パスに入らない ID（今回の 3 つ以外の変数）の形で止めないためと、
+// パスを組み立てる所を足したときに、確かめが離れた所に残って付いてこない、ということを防ぐため
 const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
+export function envValuePath(project: string, id: string): { ok: true; path: string } | { ok: false; reason: string } {
+  if (!ENV_ID_SHAPE.test(id)) {
+    return { ok: false, reason: 'Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。' };
+  }
+  return { ok: true, path: `/v1/projects/${project}/env/${id}` };
+}
 
 // 一覧の API の返事を、判断に使う形にそろえる。返事の形は
 // https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
@@ -138,7 +144,9 @@ export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | 
     return { ok: false, reason: 'Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。' };
   }
   const rows = b.envs as Record<string, unknown>[];
-  if (rows.some((e) => typeof e.id !== 'string' || !ENV_ID_SHAPE.test(e.id))) {
+  // ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。文字列でない ID が混ざると、
+  // 別々の行が同じ鍵になり、変化を見落としうる
+  if (rows.some((e) => typeof e.id !== 'string')) {
     return { ok: false, reason: 'Vercel の変数の一覧に、想定と違う形の ID があります。確かめきれないので止めます。' };
   }
   const envs = rows.map(
@@ -146,7 +154,9 @@ export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | 
       id: e.id as string,
       key: e.key as string,
       type: e.type as string,
-      visibility: e.visibility as string | null | undefined,
+      // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
+      // 分けると、値を読める Config が、何度動かしても食い違いのままになるため
+      visibility: (e.visibility ?? undefined) as string | undefined,
       // 文書は target を「配列か、production などの文字列」とする。文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
       target: typeof e.target === 'string' ? [e.target] : ((e.target as string[] | undefined) ?? []),
       gitBranch: e.gitBranch as string | undefined,
@@ -158,8 +168,9 @@ export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | 
   return { ok: true, envs };
 }
 
-// 作成の API は、配列で送った一部が失敗しても 201 で返し、失敗を failed に入れる。返事の形は
-// https://vercel.com/docs/rest-api/reference/endpoints/projects/create-one-or-more-environment-variables
+// 作成の API の 201 の返事には、必ず failed がある（返事の形は
+// https://vercel.com/docs/rest-api/reference/endpoints/projects/create-one-or-more-environment-variables ）。
+// 文書は、1 件で送ったときに 201 のまま failed に失敗が入るかを書いていない。1 件ずつ送っていても、その場合に備えて見る。
 // failed の各項目には値（error.value）も入るので、名前と理由のコードだけを返す
 export function createFailures(body: unknown): string[] {
   const b = (body ?? {}) as { error?: unknown; failed?: unknown };
@@ -170,6 +181,13 @@ export function createFailures(body: unknown): string[] {
     const code = f.error?.code;
     return `${typeof key === 'string' ? key : '（名前が返っていません）'}${typeof code === 'string' ? `（${code}）` : ''}`;
   });
+}
+
+// 識別子は、プロジェクト名やチームの slug のように画面に残したくない物なので、外のコマンドのエラーに混ざっても伏せる。
+// 長い順に置き換える。短い識別子が長い識別子の一部だと、短いほうを先に置き換えたとき、長いほうの残りが画面に出るため。
+// 空の文字列は飛ばす。空で split すると 1 文字ずつに分かれ、全部の文字の間に *** が入るため
+export function redact(text: string, secrets: readonly string[]): string {
+  return [...secrets].sort((a, b) => b.length - a.length).reduce((t, s) => (s ? t.split(s).join('***') : t), text);
 }
 
 // 外のコマンドの標準エラーから、理由が書かれた 1 行を選ぶ。

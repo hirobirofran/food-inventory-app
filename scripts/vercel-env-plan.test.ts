@@ -3,11 +3,13 @@ import {
   checkProjectsDiffer,
   createFailures,
   diffUntouched,
+  envValuePath,
   isOwnConfigShape,
   parseArgs,
   pickErrorLine,
   planEnvs,
   readEnvList,
+  redact,
   type ExistingEnv,
   type WantedEnv,
 } from './vercel-env-plan';
@@ -101,7 +103,6 @@ describe('isOwnConfigShape', () => {
   it.each([
     ['encrypted の Config', { type: 'encrypted', visibility: 'config' }],
     ['visibility の項目が無い encrypted', { type: 'encrypted', visibility: undefined }],
-    ['visibility が null の encrypted', { type: 'encrypted', visibility: null }],
   ])('%s は、入れる形にする', (_name, e) => {
     expect(isOwnConfigShape(e)).toBe(true);
   });
@@ -219,12 +220,28 @@ describe('readEnvList', () => {
     expect(readEnvList({ envs: [raw], hiddenProductionEnvCount: 1 }).ok).toBe(false);
   });
 
-  it.each([[''], ['a/b'], ['a?b'], ['a b']])('ID が %j の形なら、止める', (id) => {
-    expect(readEnvList({ envs: [{ ...raw, id }] }).ok).toBe(false);
-  });
-
   it('ID が文字列でなければ、止める', () => {
     expect(readEnvList({ envs: [{ ...raw, id: undefined }] }).ok).toBe(false);
+    expect(readEnvList({ envs: [{ ...raw, id: 1 }] }).ok).toBe(false);
+  });
+
+  // パスに入らない ID の形では止めない。形はパスを組み立てる所（envValuePath）で確かめる
+  it('ID が API のパスに入らない形でも、一覧は読める', () => {
+    expect(readEnvList({ envs: [{ ...raw, id: 'a/b' }] }).ok).toBe(true);
+  });
+
+  it('visibility が null の行は、項目なしと同じに読み、入れる形にする', () => {
+    const r = readEnvList({ envs: [{ ...raw, visibility: null }] });
+    expect(r.ok && r.envs[0].visibility).toBeUndefined();
+    expect(r.ok && isOwnConfigShape(r.envs[0])).toBe(true);
+  });
+
+  it('visibility が null と項目なしの違いだけなら、前後の比べで差にしない', () => {
+    const withoutVisibility: Record<string, unknown> = { ...raw, key: 'UNRELATED' };
+    delete withoutVisibility.visibility;
+    const b = readEnvList({ envs: [{ ...raw, key: 'UNRELATED', visibility: null }] });
+    const a = readEnvList({ envs: [withoutVisibility] });
+    expect(b.ok && a.ok && diffUntouched(b.envs, a.envs, [])).toEqual([]);
   });
 
   it('envs が無ければ、止める', () => {
@@ -250,6 +267,46 @@ describe('createFailures', () => {
 
   it('返事が error なら、失敗にする', () => {
     expect(createFailures({ error: { code: 'C', message: 'm' } })).toHaveLength(1);
+  });
+
+  it('名前が返っていなくても、失敗として数える', () => {
+    expect(createFailures({ failed: [{ error: { code: 'C', message: 'm' } }] })).toEqual(['（名前が返っていません）（C）']);
+  });
+
+  it('コードが返っていなければ、名前だけを返す', () => {
+    expect(createFailures({ failed: [{ error: { message: 'm', key: 'FAKE_A' } }] })).toEqual(['FAKE_A']);
+  });
+});
+
+describe('envValuePath', () => {
+  it('区切りや問い合わせの記号を含まない ID なら、パスを返す', () => {
+    expect(envValuePath('fake-project', 'fake_ID-1')).toEqual({ ok: true, path: '/v1/projects/fake-project/env/fake_ID-1' });
+  });
+
+  // パスの区切りや問い合わせの部分を変え、別の API を呼んでしまう形
+  it.each([[''], ['a/b'], ['a?b'], ['a&b'], ['a b'], ['..'], ['a#b'], ['a%2Fb']])('ID が %j なら、止める', (id) => {
+    expect(envValuePath('fake-project', id).ok).toBe(false);
+  });
+});
+
+describe('redact', () => {
+  it('識別子を伏せる', () => {
+    expect(redact('error in fake-team/fake-project', ['fake-team', 'fake-project'])).toBe('error in ***/***');
+  });
+
+  it('短い識別子が長い識別子の一部でも、長いほうの残りを出さない', () => {
+    expect(redact('see fake-prod-x', ['fake-prod', 'fake-prod-x'])).toBe('see ***');
+    expect(redact('see fake-prod-x', ['fake-prod-x', 'fake-prod'])).toBe('see ***');
+  });
+
+  it('空の識別子は無視する', () => {
+    expect(redact('abc', ['', 'b'])).toBe('a***c');
+  });
+
+  it('渡した一覧の並びを変えない', () => {
+    const secrets = ['a', 'abc'];
+    redact('abc', secrets);
+    expect(secrets).toEqual(['a', 'abc']);
   });
 });
 

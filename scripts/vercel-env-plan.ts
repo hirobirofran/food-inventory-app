@@ -289,7 +289,7 @@ export function parseEnvRows(rows: readonly unknown[], source: 'list' | 'record'
       key: e.key,
       type: e.type,
       // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
-      // 分けると、値を読める Config が、何度動かしても食い違いのままになるため
+      // 分けると、値を読める Config が、何度動かしても入れ直しの判断のままになる（消して作っても、次の実行でまた消すことになる）ため
       visibility: e.visibility ?? undefined,
       // 文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
       target: isStr(e.target) ? [e.target] : (e.target ?? []),

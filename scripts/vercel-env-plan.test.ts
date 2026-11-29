@@ -107,7 +107,7 @@ describe('planEnvs', () => {
     expect(ids).toEqual(['id-a']);
   });
 
-  it('plain の食い違いは、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
+  it('plain の入れ直しの理由は、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
     const reasonOf = (over: Partial<ExistingEnv>) => {
       const d = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', ...over })])[0];
       return d.action === 'replace' ? d.reason : '';

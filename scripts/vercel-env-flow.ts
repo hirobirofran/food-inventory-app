@@ -354,7 +354,8 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
     // https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/client.ts の isJSONObject）。
     // 途中の 1 件で止まっても、入った物は次の実行で「入っている」と判断され、残りだけを入れる
     // 変数ごとに、消してから作る。違う中身の物が残ったまま作ると、upsert を付けない作成は、
-    // 同じ名前・同じ入れ先の物があるとき断られる（付けると上書きになるので付けない。上のとおり）。
+    // 同じ名前・同じ入れ先の物があるとき、作れない（文書の 400 の説明に「cannot be created because it already exists」。
+    // https://vercel.com/docs/rest-api/projects/create-one-or-more-environment-variables ）。付けると上書きになるので付けない（上のとおり）。
     // 全部を消してから全部を作る順にしないのは、消えている時間を、変数ごとの短い間にするため。
     // 消した後の作成が失敗すると、その変数は無い状態になるが、次の実行が、無い変数として作る
     for (const { want: w, replaceIds } of items) {

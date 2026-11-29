@@ -94,13 +94,75 @@ export function diffUntouched(
 
 // 本番とデモに同じ名前が書かれていると、デモ用の書き込み（Preview を含む）が本番に入り、本番の Preview に残る。
 // 書いた後では戻せないので、Vercel を読む前に、名前の比べだけで止める（scripts/seed-guard.ts と同じ考え方）。
-// 防げるのは、同じ名前を 2 か所に書いた場合だけ。2 つを入れ替えて書いた場合は、この比べでは見つからない。
-// スクリプトから、どちらが本番かを確かめられる確かな目印が無いため
+// この比べで防げるのは、同じ名前を 2 か所に書いた場合だけ。2 つを入れ替えた場合や、別のプロジェクトの名前を書いた場合は、
+// 下の checkBorrowers が、アプリのサービスアカウントを借りられる相手の一覧と照らして止める
 export function checkProjectsDiffer(prod: string, demo: string): { ok: true } | { ok: false; reason: string } {
   if (prod === demo) {
     return { ok: false, reason: 'VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が同じです。本番とデモの取り違えを防ぐため、何も読まずに止めます。' };
   }
   return { ok: true };
+}
+
+// 入れる先の定義。照合（checkBorrowers）と、Vercel に書くときの先を、この 1 か所から作る。
+// 2 か所に書くと、片方だけ変えたときに、照合が実際に書く先と無関係になり、意味を失うため。
+// 並びは書く順番。デモが先なのは、Vercel には変更せずに試す方法が無く、本物の書き込みが最初の試験になるので、
+// 予想外の結果（入った種類や入れる先の形など）を、本番より先にデモで見て止めるため。
+// 本番プロジェクトの Preview には入れない。本番用プレビューは動かさず、アプリの SA を借りられる相手にも入れていないため
+// （docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
+export type ProjectRole = 'prod' | 'demo';
+export const DESTINATIONS: readonly { role: ProjectRole; label: string; environments: readonly string[] }[] = [
+  { role: 'demo', label: 'デモ', environments: ['production', 'preview'] },
+  { role: 'prod', label: '本番', environments: ['production'] },
+];
+
+// アプリのサービスアカウント（SA）を借りられる相手の一覧を、入れようとしている先と照らす。
+// 名前（VERCEL_PROD_PROJECT など）は人が .env.local に手で書くので、入れ替えや、別のプロジェクトの名前の書き間違いが起きうる。
+// 逆に書くと、デモに先に書いて確かめる安全策も効かず、最初の書き込みが実際の本番に向かう。
+// 一覧を拠り所にできるのは、その相手が、Terraform（infra/terraform/service_accounts.tf）が作り、
+// オーナーが plan を見て承認して適用した物で、3 つの変数が要る相手と、ちょうど同じだから。
+// 見るのは workloadIdentityUser の許可だけ。ほかの許可（SA の管理や、トークンを作る許可）は、この判断に関係しない。
+// 読み解けない物が 1 つでもあれば進まない（条件付き、別のプールや番号やチーム、属性の一部で指す principalSet:// など）。
+// 一部だけ読んで進むと、読めなかった相手が、実際は入れる先かどうかを確かめずに通してしまうため。
+// 理由に、一覧の中身や名前をそのまま入れない。理由はそのまま画面に出る。
+//
+// 防げないのは、最初の設定（infra/bootstrap/bootstrap.sh）のときに名前を逆に渡し、そのまま適用されていた場合。
+// 一覧の名前も、元は同じ .env.local から来るため。その場合は、一覧と書いた名前が揃って逆になり、照合は通る
+export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
+export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
+const BORROWER_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):environment:([A-Za-z0-9_-]+)$/;
+
+export function checkBorrowers(
+  policy: unknown,
+  scope: BorrowerScope,
+  names: Readonly<Record<ProjectRole, string>>,
+): { ok: true } | { ok: false; reason: string } {
+  const unreadable = (what: string) => ({ ok: false as const, reason: `アプリのサービスアカウントの許可の一覧を読み解けません（${what}）。確かめきれないので、何も書かずに止めます。` });
+  const bindings = (policy as { bindings?: unknown } | null)?.bindings;
+  if (!Array.isArray(bindings)) return unreadable('返事の形が想定と違います');
+  const mine = bindings.filter((b) => (b as { role?: unknown } | null)?.role === WORKLOAD_IDENTITY_USER_ROLE) as { members?: unknown; condition?: unknown }[];
+  if (mine.length === 0) return unreadable('Vercel の相手に当たる許可がありません');
+  if (mine.some((b) => b.condition !== undefined)) return unreadable('条件が付いた許可があります');
+  if (mine.some((b) => !Array.isArray(b.members) || b.members.some((m) => typeof m !== 'string'))) return unreadable('相手の形が想定と違います');
+
+  const prefix = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:${scope.teamSlug}:project:`;
+  const actual = new Set<string>();
+  for (const member of mine.flatMap((b) => b.members as string[])) {
+    const m = member.startsWith(prefix) ? BORROWER_REST.exec(member.slice(prefix.length)) : null;
+    if (!m) return unreadable('想定と違う形の相手があります');
+    actual.add(`${m[1]}:${m[2]}`);
+  }
+
+  const expectedFor = (n: Readonly<Record<ProjectRole, string>>) =>
+    new Set(DESTINATIONS.flatMap((d) => d.environments.map((env) => `${n[d.role]}:${env}`)));
+  const same = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((x) => b.has(x));
+  if (same(actual, expectedFor(names))) return { ok: true };
+  if (same(actual, expectedFor({ prod: names.demo, demo: names.prod }))) {
+    return { ok: false, reason: 'VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が、逆に書かれています。Vercel の変数を読まずに止めます。' };
+  }
+  return {
+    ok: false,
+    reason: '入れようとしているプロジェクトと環境が、アプリのサービスアカウントを借りられる相手と一致しません。VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT を確かめてください。Vercel の変数を読まずに止めます。',
+  };
 }
 
 // 既定を「確かめるだけ」にするのは、引数の打ち間違いや、npm run で -- を忘れた（npm が引数を渡さない）ときに、

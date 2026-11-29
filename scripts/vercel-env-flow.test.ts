@@ -8,6 +8,7 @@ import { execute, type Run } from './vercel-env-flow';
 // 値は、ひと目で作り物と分かる物にする（実在の識別子を書かない）
 const IDS = {
   GCP_PROJECT_ID: 'fake-gcp-project',
+  APP_SA_EMAIL: 'fake-app-sa@fake-gcp-project.iam.gserviceaccount.com',
   VERCEL_TEAM_SLUG: 'fake-team',
   VERCEL_PROD_PROJECT: 'fake-prod-app',
   VERCEL_DEMO_PROJECT: 'fake-demo-app',
@@ -33,7 +34,20 @@ type Options = {
   touchOtherOnPost?: boolean;
   // 失敗した書き込みの後の、一覧の読み取りを失敗させる
   failReadAfterFailure?: boolean;
+  // アプリの SA の許可の一覧。省くと、実際の入れる先と同じ相手だけが入った一覧
+  policy?: unknown;
+  failPolicyRead?: boolean;
 };
+
+// 実物の許可の一覧と同じ形（Terraform が作る相手）。名前は作り物
+const member = (name: string, env: string) =>
+  `principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/vercel/subject/owner:${IDS.VERCEL_TEAM_SLUG}:project:${name}:environment:${env}`;
+const policyOf = (prodName: string, demoName: string) => ({
+  bindings: [
+    { role: 'roles/iam.serviceAccountAdmin', members: ['serviceAccount:fake-admin@example.invalid'] },
+    { role: 'roles/iam.workloadIdentityUser', members: [member(prodName, 'production'), member(demoName, 'production'), member(demoName, 'preview')] },
+  ],
+});
 
 const other = (n: number): Stored => ({ id: `id-other-${n}`, key: `FAKE_OTHER_${n}`, value: 'x', type: 'encrypted', visibility: 'config', target: ['production'], updatedAt: 1 });
 const own = (key: string, target: string[]): Stored => ({ id: `id-${key}-${target.join('')}`, key, value: VALUES[key], type: 'encrypted', visibility: 'config', target, updatedAt: 2 });
@@ -84,6 +98,10 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
     }
     if (cmd === 'gcloud' && args[0] === 'auth') return ok('fake@example.invalid\n');
     if (cmd === 'gcloud' && args[0] === 'projects') return ok(`${PROJECT_NUMBER}\n`);
+    if (cmd === 'gcloud' && args[1] === 'service-accounts') {
+      if (options.failPolicyRead) return ng('Error: fake policy failure');
+      return ok(JSON.stringify(options.policy ?? policyOf(IDS.VERCEL_PROD_PROJECT, IDS.VERCEL_DEMO_PROJECT)));
+    }
     if (cmd === 'gcloud' && args[0] === 'iam') return ok('ACTIVE\n');
     throw new Error(`作り物が知らない呼び出し: ${cmd} ${args[0]}`);
   };
@@ -191,5 +209,51 @@ describe('流れ: 書き込みが途中で失敗する', () => {
     expect(text).toContain('Vercel への書き込みの呼び出しに失敗しました');
     expect(text).toContain('確かめられていません');
     expect(text).toContain('本番には書かずに止めました');
+  });
+});
+
+describe('流れ: 入れる先の照合', () => {
+  const misentries: [string, Record<string, string>][] = [
+    ['本番とデモに同じ名前', { VERCEL_DEMO_PROJECT: prod }],
+    ['存在しない名前', { VERCEL_PROD_PROJECT: 'fake-missing-app' }],
+    ['本番とデモが逆', { VERCEL_PROD_PROJECT: demo, VERCEL_DEMO_PROJECT: prod }],
+    ['チームにある別のプロジェクトの名前', { VERCEL_PROD_PROJECT: 'fake-other-app' }],
+  ];
+  const vercelApiCalls = (calls: Call[]) => calls.filter((c) => c.cmd === 'vercel' && c.args[0] === 'api');
+  for (const [label, over] of misentries) {
+    for (const argv of [[], ['--apply']]) {
+      it(`3 つがまだ無い状態で、${label}: ${argv.length === 0 ? '引数なし' : '--apply'} でも、変数の一覧を読む前に止まり、書き込みも無く、失敗で終わる`, () => {
+        const r = harness({}, argv, over);
+        expect(r.exitCode).toBe(1);
+        expect(r.posted).toHaveLength(0);
+        // Vercel の変数の一覧を読むより前に止まる（vercel api の呼び出しが 0 回）
+        expect(vercelApiCalls(r.calls)).toHaveLength(0);
+      });
+    }
+  }
+
+  it('本番とデモが逆のときは、逆に書いていると分かる文で止まる', () => {
+    const r = harness({}, [], { VERCEL_PROD_PROJECT: demo, VERCEL_DEMO_PROJECT: prod });
+    expect(r.err.join('\n')).toContain('逆');
+  });
+
+  it('止めるときの文に、プロジェクト名やチームの slug を載せない', () => {
+    const r = harness({}, [], { VERCEL_PROD_PROJECT: 'fake-missing-app' });
+    const text = r.err.join('\n');
+    for (const name of [demo, prod, 'fake-missing-app', IDS.VERCEL_TEAM_SLUG]) expect(text).not.toContain(name);
+  });
+
+  it('許可の一覧を読めない: 変数の一覧を読む前に、失敗で終わる', () => {
+    const r = harness({ failPolicyRead: true }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(vercelApiCalls(r.calls)).toHaveLength(0);
+  });
+
+  it('APP_SA_EMAIL が無い、または形が違う: 外のコマンドを呼ばずに失敗で終わる', () => {
+    for (const v of [undefined, 'not-an-email', 'fake-app-sa@fake-gcp-projectXiamXgserviceaccountXcom']) {
+      const r = harness({}, [], { APP_SA_EMAIL: v });
+      expect(r.exitCode).toBe(1);
+      expect(r.calls).toHaveLength(0);
+    }
   });
 });

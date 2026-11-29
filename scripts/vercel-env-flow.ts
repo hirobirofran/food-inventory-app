@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  checkBorrowers,
   checkProjectsDiffer,
   createFailures,
+  DESTINATIONS,
   diffUntouched,
   envValuePath,
   isOwnConfigShape,
@@ -40,8 +42,11 @@ const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()]+$/;
 
 // 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
 // 別々に持つと、名前を足したときに片方だけ直して、有るかは確かめるが形は確かめない変数ができるため
+const SA_EMAIL_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/;
+
 const IDENTIFIER_SHAPES = {
   GCP_PROJECT_ID: GCP_PROJECT_ID_SHAPE,
+  APP_SA_EMAIL: SA_EMAIL_SHAPE,
   VERCEL_TEAM_SLUG: NAME_SHAPE,
   VERCEL_PROD_PROJECT: NAME_SHAPE,
   VERCEL_DEMO_PROJECT: NAME_SHAPE,
@@ -111,6 +116,7 @@ function loadIdentifiers(ctx: Ctx) {
   if (!differ.ok) die(differ.reason);
   return {
     gcpProjectId: get('GCP_PROJECT_ID'),
+    appSa: get('APP_SA_EMAIL'),
     slug: get('VERCEL_TEAM_SLUG'),
     prod: get('VERCEL_PROD_PROJECT'),
     demo: get('VERCEL_DEMO_PROJECT'),
@@ -237,7 +243,7 @@ function main(ctx: Ctx) {
     );
   }
   const ids = loadIdentifiers(ctx);
-  ctx.secrets.push(ids.gcpProjectId, ids.slug, ids.prod, ids.demo);
+  ctx.secrets.push(ids.gcpProjectId, ids.appSa, ids.slug, ids.prod, ids.demo);
 
   requireLogin(ctx, 'vercel', ['whoami'], 'Vercel CLI を入れてください（docs/SETUP.md の 9 章）。', "Vercel にログインしていません。'vercel login' を実行してください。");
   const gcloudLoginHint = "gcloud にログインしていません。'gcloud auth login' を実行してください。";
@@ -276,17 +282,30 @@ function main(ctx: Ctx) {
     ['GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID', PROVIDER_ID],
   ];
   const ownKeys = values.map(([k]) => k);
-  // 書く順番はデモが先。Vercel には変更せずに試す方法が無く、本物の書き込みが最初の試験になるので、
-  // 予想外の結果（入った種類や入れる先の形など）を、本番より先にデモで見て止めるため。
-  // 本番プロジェクトの Preview には入れない。本番用プレビューは動かさず、
-  // アプリの SA を借りられる相手にも入れていないため（docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
-  const withWanted = (label: string, name: string, wantedTargets: readonly string[]): Project => ({
-    label,
-    name,
-    wantedTargets,
-    wanted: values.map(([key, value]) => ({ key, value, target: wantedTargets })),
-  });
-  const projects: Project[] = [withWanted('デモ', ids.demo, ['production', 'preview']), withWanted('本番', ids.prod, ['production'])];
+  // 入れる先は DESTINATIONS（vercel-env-plan.ts）から作る。照合と書き込みで、同じ定義を使うため
+  const names = { prod: ids.prod, demo: ids.demo };
+  const projects: Project[] = DESTINATIONS.map((d) => ({
+    label: d.label,
+    name: names[d.role],
+    wantedTargets: d.environments,
+    wanted: values.map(([key, value]) => ({ key, value, target: d.environments })),
+  }));
+
+  // Vercel の変数の一覧を読むより前に、書いた名前が、アプリの SA を借りられる相手と合うかを確かめる。
+  // 理由は checkBorrowers のコメント
+  const policyText = gcloudValue(
+    ctx,
+    ['iam', 'service-accounts', 'get-iam-policy', ids.appSa, `--project=${ids.gcpProjectId}`, '--format=json'],
+    'アプリのサービスアカウントの許可の一覧を読めませんでした（docs/SETUP.md の 9 章の前提）。',
+  );
+  let policy: unknown;
+  try {
+    policy = JSON.parse(policyText);
+  } catch {
+    die('アプリのサービスアカウントの許可の一覧を読み解けません（返事が JSON ではありません）。確かめきれないので、何も書かずに止めます。');
+  }
+  const borrowers = checkBorrowers(policy, { projectNumber, poolId: POOL_ID, teamSlug: ids.slug }, names);
+  if (!borrowers.ok) die(borrowers.reason);
 
   const before = projects.map((p) => readExisting(ctx, ids.slug, p.name, ownKeys));
   const plans = projects.map((p, i) => planEnvs(p.wanted, before[i]));

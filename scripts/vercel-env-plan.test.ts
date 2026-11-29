@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  checkBorrowers,
   checkProjectsDiffer,
   createFailures,
   diffUntouched,
@@ -321,5 +322,79 @@ describe('pickErrorLine', () => {
 
   it('何も無ければ、空にする', () => {
     expect(pickErrorLine('')).toBe('');
+  });
+});
+
+describe('checkBorrowers', () => {
+  const scope = { projectNumber: '000111222333', poolId: 'fake-pool', teamSlug: 'fake-team' };
+  const names = { prod: 'fake-prod', demo: 'fake-demo' };
+  const base = 'principal://iam.googleapis.com/projects/000111222333/locations/global/workloadIdentityPools/fake-pool/subject/owner:fake-team:project:';
+  const mem = (name: string, env: string) => `${base}${name}:environment:${env}`;
+  const role = 'roles/iam.workloadIdentityUser';
+  const good = [mem('fake-prod', 'production'), mem('fake-demo', 'production'), mem('fake-demo', 'preview')];
+  const policy = (members: unknown, extra: object = {}) => ({
+    bindings: [{ role: 'roles/iam.serviceAccountAdmin', members: ['serviceAccount:fake@example.invalid'] }, { role, members, ...extra }],
+  });
+  const reason = (r: ReturnType<typeof checkBorrowers>) => (r.ok ? '' : r.reason);
+
+  it('入れる先と過不足なく一致すれば、進む（並びが違っても）', () => {
+    expect(checkBorrowers(policy(good), scope, names)).toEqual({ ok: true });
+    expect(checkBorrowers(policy([...good].reverse()), scope, names)).toEqual({ ok: true });
+  });
+
+  it('本番とデモが逆なら、逆と分かる文で止まる', () => {
+    const r = checkBorrowers(policy(good), scope, { prod: 'fake-demo', demo: 'fake-prod' });
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('逆');
+  });
+
+  it('別のプロジェクトの名前なら、一致しないと分かる文で止まる（逆とは言わない）', () => {
+    const r = checkBorrowers(policy(good), scope, { prod: 'fake-other', demo: 'fake-demo' });
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('一致しません');
+    expect(reason(r)).not.toContain('逆');
+  });
+
+  it('preview が足りない、または余計な環境がある', () => {
+    expect(checkBorrowers(policy(good.slice(0, 2)), scope, names).ok).toBe(false);
+    expect(checkBorrowers(policy([...good, mem('fake-prod', 'preview')]), scope, names).ok).toBe(false);
+  });
+
+  it('想定外の相手が混ざる（principalSet、serviceAccount、user）と止まる', () => {
+    const set = 'principalSet://iam.googleapis.com/projects/000111222333/locations/global/workloadIdentityPools/fake-pool/*';
+    for (const extra of [set, 'serviceAccount:fake@example.invalid', 'user:fake@example.invalid']) {
+      expect(checkBorrowers(policy([...good, extra]), scope, names).ok).toBe(false);
+    }
+  });
+
+  it('プール・プロジェクト番号・チームが違う相手が混ざると止まる', () => {
+    expect(checkBorrowers(policy(good), { ...scope, poolId: 'fake-other-pool' }, names).ok).toBe(false);
+    expect(checkBorrowers(policy(good), { ...scope, projectNumber: '999' }, names).ok).toBe(false);
+    expect(checkBorrowers(policy(good), { ...scope, teamSlug: 'fake-other-team' }, names).ok).toBe(false);
+  });
+
+  it('condition が付いていると止まる', () => {
+    expect(checkBorrowers(policy(good, { condition: { title: 'fake', expression: 'true' } }), scope, names).ok).toBe(false);
+  });
+
+  it('この役割の許可が無い、または返事の形が想定と違うと止まる', () => {
+    expect(checkBorrowers({ bindings: [] }, scope, names).ok).toBe(false);
+    expect(checkBorrowers({ bindings: [{ role: 'roles/iam.serviceAccountAdmin', members: good }] }, scope, names).ok).toBe(false);
+    expect(checkBorrowers({}, scope, names).ok).toBe(false);
+    expect(checkBorrowers(null, scope, names).ok).toBe(false);
+    expect(checkBorrowers('x', scope, names).ok).toBe(false);
+    expect(checkBorrowers(policy('not-an-array'), scope, names).ok).toBe(false);
+    expect(checkBorrowers(policy([1]), scope, names).ok).toBe(false);
+  });
+
+  it('ほかの役割の相手は見ない', () => {
+    const p = policy(good);
+    p.bindings.push({ role: 'roles/iam.serviceAccountTokenCreator', members: ['user:fake@example.invalid'] });
+    expect(checkBorrowers(p, scope, names)).toEqual({ ok: true });
+  });
+
+  it('止める文に、名前や番号を載せない', () => {
+    const r = checkBorrowers(policy([...good, 'user:fake@example.invalid']), scope, names);
+    for (const v of ['fake-prod', 'fake-demo', 'fake-team', '000111222333', 'fake-pool']) expect(reason(r)).not.toContain(v);
   });
 });

@@ -13,9 +13,13 @@ import {
   planEnvs,
   readEnvList,
   redact,
+  type Check,
   type ExistingEnv,
   type WantedEnv,
 } from './vercel-env-plan';
+
+// 止める理由の取り出し（止まらないときは空）
+const reason = (r: Check) => (r.ok ? '' : r.reason);
 
 // テストの値は、ひと目で作り物と分かる物にする（実在の識別子を書かない）
 const wanted: WantedEnv[] = [
@@ -87,6 +91,16 @@ describe('planEnvs', () => {
   it('同じ名前が 2 件以上あれば、食い違いにする', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A' }), existing({ key: 'FAKE_A', id: 'other-id' })]);
     expect(plan[0].action).toBe('conflict');
+  });
+
+  it('plain の食い違いは、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
+    const reasonOf = (over: Partial<ExistingEnv>) => {
+      const d = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', ...over })])[0];
+      return d.action === 'conflict' ? d.reason : '';
+    };
+    expect(reasonOf({ type: 'plain', visibility: 'config' })).not.toContain('Config ではありません');
+    expect(reasonOf({ type: 'plain', visibility: 'config' })).toContain('encrypted の Config');
+    expect(reasonOf({ type: 'sensitive', visibility: 'secret', value: undefined })).toContain('Config ではありません');
   });
 
   it('食い違いの理由に、値を含めない', () => {
@@ -339,7 +353,6 @@ describe('checkBorrowers', () => {
   });
   // 本体は gcloud が返した文字列を受ける。テストは、読みやすいよう、値で書いて文字列にして渡す
   const checkBorrowers = (p: unknown, sc: typeof scope, n: typeof names) => checkBorrowersText(JSON.stringify(p), sc, n);
-  const reason = (r: ReturnType<typeof checkBorrowers>) => (r.ok ? '' : r.reason);
 
   it('入れる先と過不足なく一致すれば、進む（並びが違っても）', () => {
     expect(checkBorrowers(policy(good), scope, names)).toEqual({ ok: true });
@@ -375,6 +388,21 @@ describe('checkBorrowers', () => {
     expect(checkBorrowers(policy(good), { ...scope, poolId: 'fake-other-pool' }, names).ok).toBe(false);
     expect(checkBorrowers(policy(good), { ...scope, projectNumber: '999' }, names).ok).toBe(false);
     expect(checkBorrowers(policy(good), { ...scope, teamSlug: 'fake-other-team' }, names).ok).toBe(false);
+  });
+
+  it('チームの名前だけが違う相手しかないときは、チームの名前を確かめるよう分かる文で止まる（名前は載せない）', () => {
+    const r = checkBorrowers(policy(good), { ...scope, teamSlug: 'fake-other-team' }, names);
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('VERCEL_TEAM_SLUG');
+    expect(reason(r)).not.toContain('読み解けません');
+    for (const v of ['fake-team', 'fake-other-team', 'fake-prod', 'fake-demo', '000111222333', 'fake-pool']) expect(reason(r)).not.toContain(v);
+  });
+
+  it('チームの名前が違う相手と合う相手が混ざるときは、書き間違いと言い切らず、読み解けないとして止まる', () => {
+    const otherTeam = mem('fake-prod', 'production').replace('owner:fake-team:', 'owner:fake-other-team:');
+    const r = checkBorrowers(policy([...good, otherTeam]), scope, names);
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('読み解けません');
   });
 
   it('condition が付いていると止まる', () => {
@@ -420,7 +448,6 @@ describe('parseJson', () => {
 });
 
 describe('checkWifResourceUsable', () => {
-  const reason = (r: ReturnType<typeof checkWifResourceUsable>) => (r.ok ? '' : r.reason);
   const name = 'projects/000111222333/locations/global/workloadIdentityPools/fake-pool';
 
   it('state が ACTIVE で、disabled が無い・false なら進む', () => {

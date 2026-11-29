@@ -44,7 +44,8 @@ const VALUES: Record<string, string> = {
 
 type Stored = { id: string; key: string; value: string; type: string; visibility: string; target: string[]; updatedAt: number };
 type Call = { cmd: string; args: string[]; body?: Record<string, unknown> };
-type PostFailure = 'exit' | 'error-body' | 'failed-list';
+// unexpected は、返事の形が想定と違い（failed の中身が null）、ファイル操作でも Stop でもない例外が出る場合
+type PostFailure = 'exit' | 'error-body' | 'failed-list' | 'unexpected';
 
 type Options = {
   // プロジェクト名 → 入っている変数。省くと、前からある無関係な変数だけ
@@ -53,16 +54,24 @@ type Options = {
   failPostAt?: { index: number; mode: PostFailure };
   // 書き込みのたびに、前からあった変数を変える（API の挙動が想定と違う場合）
   touchOtherOnPost?: boolean;
-  // 失敗した書き込みの後の、一覧の読み取りを失敗させる
-  failReadAfterFailure?: boolean;
-  // 1 件でも書き込んだ後の、一覧の読み取り、または値の復号を、失敗させる（書き込みは成功していてよい）
+  // 1 件でも書き込んだ後（失敗した書き込みを含む）の、一覧の読み取り、または値の復号を、失敗させる（書き込みは成功していてよい）
   failReadAfterWrite?: 'list' | 'decrypt';
   // 値の復号の API が返す本文（JSON の文字列）。省くと、入っている値を返す
   decryptReply?: string;
   // 書き込みで入る変数の visibility。省くと、送ったとおり。secret を指定すると、読み戻した種類が違う
   storedVisibility?: string;
+  // 書き込みの返事は成功だが、読み戻すと入っていない変数の名前
+  dropStored?: string[];
   // vercel whoami の失敗の標準エラー。指定すると、ログインの確認が失敗する
   whoamiFails?: string;
+  // true にすると、--version も失敗する（コマンドが入っていない）
+  versionFails?: boolean;
+  // gcloud auth list の標準出力。省くと、アカウントが 1 つ
+  accountList?: string;
+  // gcloud の、プールの describe の失敗の標準エラー。指定すると、失敗する
+  poolFails?: string;
+  // gcloud の、アプリの SA の許可の一覧の失敗の標準エラー。指定すると、失敗する（failPolicyRead より優先）
+  policyFails?: string;
   // gcloud のプールとプロバイダの describe の返事（JSON の文字列）。省くと、有効
   poolReply?: string;
   providerReply?: string;
@@ -93,14 +102,13 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
   const initial = options.projects ?? { [IDS.VERCEL_DEMO_PROJECT]: [other(1)], [IDS.VERCEL_PROD_PROJECT]: [other(1)] };
   for (const [name, list] of Object.entries(initial)) state[name] = list.map((e) => ({ ...e, target: [...e.target] }));
   let posts = 0;
-  let failed = false;
   const ok = (stdout = ''): Run => ({ ok: true, stdout, stderr: '' });
   const ng = (stderr = 'Error: fake failure'): Run => ({ ok: false, stdout: '', stderr });
 
   const run = (cmd: string, args: string[], opts: { cwd?: string } = {}): Run => {
     const call: Call = { cmd, args };
     calls.push(call);
-    if (args[0] === '--version') return ok('fake 1.0\n');
+    if (args[0] === '--version') return options.versionFails ? ng('Error: fake not found') : ok('fake 1.0\n');
     if (cmd === 'vercel' && args[0] === 'whoami') return options.whoamiFails ? ng(options.whoamiFails) : ok('fake-user\n');
     if (cmd === 'vercel' && args[0] === 'api') {
       const path = args[1];
@@ -112,19 +120,19 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
         call.body = body;
         const index = posts++;
         if (options.failPostAt?.index === index) {
-          failed = true;
           if (options.failPostAt.mode === 'exit') return ng('Error: fake post failure');
           if (options.failPostAt.mode === 'error-body') return ok(JSON.stringify({ error: { code: 'fake' } }));
+          if (options.failPostAt.mode === 'unexpected') return ok(JSON.stringify({ failed: [null] }));
           return ok(JSON.stringify({ failed: [{ error: { key: body.key, code: 'fake_code', value: 'x' } }] }));
         }
         const list = state[m[1]];
+        if (options.dropStored?.includes(body.key as string)) return ok(JSON.stringify({ created: {}, failed: [] }));
         const visibility = options.storedVisibility ?? (body.visibility as string);
         list.push({ id: `id-new-${index}`, key: body.key as string, value: body.value as string, type: body.type as string, visibility, target: body.target as string[], updatedAt: 3 });
         if (options.touchOtherOnPost) list[0].updatedAt += 1;
         return ok(JSON.stringify({ created: {}, failed: [] }));
       }
       if (m) {
-        if (failed && options.failReadAfterFailure) return ng('Error: fake read failure');
         if (posts > 0 && options.failReadAfterWrite === 'list') return ng('Error: fake read failure');
         return ok(JSON.stringify({ envs: state[m[1]].map((e) => ({ ...e, value: 'ciphertext' })) }));
       }
@@ -135,13 +143,15 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
         return ok(JSON.stringify({ value: state[d[1]].find((e) => e.id === d[2])?.value }));
       }
     }
-    if (cmd === 'gcloud' && args[0] === 'auth') return ok('fake@example.invalid\n');
+    if (cmd === 'gcloud' && args[0] === 'auth') return ok(options.accountList ?? 'fake@example.invalid\n');
     if (cmd === 'gcloud' && args[0] === 'projects') return ok(`${PROJECT_NUMBER}\n`);
     if (cmd === 'gcloud' && args[1] === 'service-accounts') {
+      if (options.policyFails) return ng(options.policyFails);
       if (options.failPolicyRead) return ng('Error: fake policy failure');
       return ok(JSON.stringify(options.policy ?? policyOf(IDS.VERCEL_PROD_PROJECT, IDS.VERCEL_DEMO_PROJECT)));
     }
     if (cmd === 'gcloud' && args[0] === 'iam') {
+      if (options.poolFails && !args.includes('providers')) return ng(options.poolFails);
       const reply = args.includes('providers') ? options.providerReply : options.poolReply;
       return ok(reply ?? JSON.stringify({ name: 'projects/fake/locations/global/workloadIdentityPools/fake', state: 'ACTIVE' }));
     }
@@ -154,6 +164,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
 }
 
 const projectOf = (c: Call) => c.args[1].split('/')[3];
+const postsTo = (r: { posted: Call[] }, name: string) => r.posted.filter((c) => projectOf(c) === name);
 // 呼び出しを、順番が読める短い文字列にする。変数 1 件ごとの値の復号は、順番の確かめに要らないので除く
 const sequence = (calls: Call[]) =>
   calls
@@ -244,13 +255,43 @@ describe('流れ: 書き込みが途中で失敗する', () => {
   }
 
   it('読み戻しも失敗した: 書き込みの失敗の理由と、確かめられなかったことを並べて、本番には書かずに失敗で終わる', () => {
-    const r = harness({ failPostAt: { index: 1, mode: 'exit' }, failReadAfterFailure: true }, ['--apply']);
+    const r = harness({ failPostAt: { index: 1, mode: 'exit' }, failReadAfterWrite: 'list' }, ['--apply']);
     expect(r.exitCode).toBe(1);
-    expect(r.posted.filter((c) => projectOf(c) === prod)).toHaveLength(0);
+    expect(postsTo(r, prod)).toHaveLength(0);
     const text = r.err.join('\n');
     expect(text).toContain('Vercel への書き込みの呼び出しに失敗しました');
     expect(text).toContain('確かめられていません');
     expect(text).toContain('本番には書かずに止めました');
+  });
+});
+
+describe('流れ: 書き込みが途中で失敗した後の、読み戻しの表示', () => {
+  it('成功の返事が来たのに読み戻すと入っていない変数は、送っていない変数と分けて、書いたのに入っていないと出す', () => {
+    // 1 件目は成功の返事が来たが入っていない。2 件目の送信が失敗し、3 件目は送っていない
+    const r = harness({ failPostAt: { index: 1, mode: 'exit' }, dropStored: [KEYS[0]] }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    // 書き込みの前の確かめの行より後（読み戻しの行）を見る
+    const line = (key: string) => r.out.filter((l) => l.startsWith(key + '（デモ')).at(-1) ?? '';
+    expect(line(KEYS[0])).toContain('書いたのに入っていない');
+    expect(line(KEYS[1])).toContain('書き込みが途中で止まったので、入っていない');
+    expect(line(KEYS[2])).toContain('書き込みが途中で止まったので、入っていない');
+    expect(r.err.join('\n')).toContain('読み戻した結果が、入れたはずの状態と違います');
+  });
+
+  it('送っていない変数が入っていないだけなら、入れたはずの状態と違うとは言わない', () => {
+    const r = harness({ failPostAt: { index: 1, mode: 'exit' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).not.toContain('読み戻した結果が、入れたはずの状態と違います');
+  });
+
+  it('ファイル操作以外の想定外の例外: ファイルの操作とは言わず、想定外と出し、読み戻して比べてから止まる', () => {
+    const r = harness({ failPostAt: { index: 1, mode: 'unexpected' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(sequence(r.calls)).toEqual([`GET list ${demo}`, `GET list ${prod}`, `POST ${demo} ${KEYS[0]}`, `POST ${demo} ${KEYS[1]}`, `GET list ${demo}`]);
+    const text = r.err.join('\n');
+    expect(text).toContain('想定外のエラーが起きました（TypeError）');
+    expect(text).not.toContain('ファイルの操作');
+    expect(text).toContain('読み戻して比べた限り、書き込みの前後で変わっていません');
   });
 });
 
@@ -279,6 +320,25 @@ describe('流れ: 入れる先の照合', () => {
     expect(r.err.join('\n')).toContain('逆');
   });
 
+  it('チームの名前だけが違う: 書き間違いと分かる文で、変数の一覧を読む前に止まる（名前は載せない）', () => {
+    const r = harness({}, ['--apply'], { VERCEL_TEAM_SLUG: 'fake-typo-team' });
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('VERCEL_TEAM_SLUG');
+    expect(text).not.toContain('読み解けません');
+    expect(text).not.toContain('fake-typo-team');
+    expect(vercelApiCalls(r.calls)).toHaveLength(0);
+  });
+
+  it('外のコマンドの標準エラーに識別子やプロジェクトの番号が混ざっても、表示では伏せる', () => {
+    const stderr = `Error: denied on projects/${PROJECT_NUMBER}/serviceAccounts/${IDS.APP_SA_EMAIL} for ${IDS.GCP_PROJECT_ID} ${IDS.VERCEL_TEAM_SLUG} ${IDS.VERCEL_PROD_PROJECT} ${IDS.VERCEL_DEMO_PROJECT}`;
+    const r = harness({ policyFails: stderr }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('***');
+    for (const v of [PROJECT_NUMBER, ...Object.values(IDS)]) expect(text).not.toContain(v);
+  });
+
   it('止めるときの文に、プロジェクト名やチームの slug を載せない', () => {
     const r = harness({}, [], { VERCEL_PROD_PROJECT: 'fake-missing-app' });
     const text = r.err.join('\n');
@@ -301,12 +361,10 @@ describe('流れ: 入れる先の照合', () => {
 });
 
 describe('流れ: 書き込みの後の確かめで、本番を守る', () => {
-  const prodPosts = (r: ReturnType<typeof harness>) => r.posted.filter((c) => projectOf(c) === prod);
-
   it('書き込みは成功したが、読み戻すと読めない種類で入っていた: 本番に書かず、失敗で終わる', () => {
     const r = harness({ storedVisibility: 'secret' }, ['--apply']);
     expect(r.exitCode).toBe(1);
-    expect(prodPosts(r)).toHaveLength(0);
+    expect(postsTo(r, prod)).toHaveLength(0);
     const text = r.err.join('\n');
     expect(text).toContain('読み戻した結果が、入れたはずの状態と違います');
     expect(text).toContain('本番には書かずに止めました');
@@ -316,7 +374,7 @@ describe('流れ: 書き込みの後の確かめで、本番を守る', () => {
   it('書き込みは成功したが、前からあった変数が変わっていた: 本番に書かず、失敗で終わる', () => {
     const r = harness({ touchOtherOnPost: true }, ['--apply']);
     expect(r.exitCode).toBe(1);
-    expect(prodPosts(r)).toHaveLength(0);
+    expect(postsTo(r, prod)).toHaveLength(0);
     const text = r.err.join('\n');
     expect(text).toContain('前からあった変数が、書き込みの前後で変わっています');
     expect(text).toContain('本番には書かずに止めました');
@@ -326,8 +384,8 @@ describe('流れ: 書き込みの後の確かめで、本番を守る', () => {
     const r = harness({ projects: { [demo]: withOwn(['production', 'preview']), [prod]: [other(1)] } }, ['--apply']);
     expect(r.exitCode).toBe(0);
     expect(r.err).toEqual([]);
-    expect(r.posted.filter((c) => projectOf(c) === demo)).toHaveLength(0);
-    expect(prodPosts(r).map((c) => c.body?.key)).toEqual(KEYS);
+    expect(postsTo(r, demo)).toHaveLength(0);
+    expect(postsTo(r, prod).map((c) => c.body?.key)).toEqual(KEYS);
     expect(r.out.join('\n')).toContain('書かずに済ませました');
   });
 
@@ -341,13 +399,11 @@ describe('流れ: 書き込みの後の確かめで、本番を守る', () => {
 });
 
 describe('流れ: 書き込みが成功した後に、読み戻しが失敗する', () => {
-  const prodPosts = (r: ReturnType<typeof harness>) => r.posted.filter((c) => projectOf(c) === prod);
-
   it('一覧の読み取りが失敗: 書いたことと、確かめられていないことと、本番に書いていないことを出して、失敗で終わる', () => {
     const r = harness({ failReadAfterWrite: 'list' }, ['--apply']);
     expect(r.exitCode).toBe(1);
     expect(r.posted).toHaveLength(3);
-    expect(prodPosts(r)).toHaveLength(0);
+    expect(postsTo(r, prod)).toHaveLength(0);
     const text = r.err.join('\n');
     expect(text).toContain('デモに書き込みました');
     expect(text).toContain('確かめられていません');
@@ -358,7 +414,7 @@ describe('流れ: 書き込みが成功した後に、読み戻しが失敗す�
     for (const touched of [false, true]) {
       const r = harness({ failReadAfterWrite: 'decrypt', touchOtherOnPost: touched }, ['--apply']);
       expect(r.exitCode).toBe(1);
-      expect(prodPosts(r)).toHaveLength(0);
+      expect(postsTo(r, prod)).toHaveLength(0);
       const text = r.err.join('\n');
       expect(text).toContain('入れた変数の中身は確かめられていません');
       if (touched) expect(text).toContain('前からあった変数が、書き込みの前後で変わっています');
@@ -416,6 +472,31 @@ describe('流れ: 想定外の返事・失敗の理由', () => {
     const text = r.err.join('\n');
     expect(text).toContain('fake network down');
     expect(text).not.toContain('ログインしていません');
+  });
+});
+
+describe('流れ: 外のコマンドの確認が失敗する', () => {
+  it('プールを GCP から読めない: 無いと決めつけず、読めなかったと出して、Vercel を読まずに止まる', () => {
+    const r = harness({ poolFails: 'Error: fake permission denied' }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('読めませんでした');
+    expect(text).toContain('fake permission denied');
+    expect(text).not.toContain('プールがありません');
+    expect(r.calls.filter((c) => c.cmd === 'vercel' && c.args[0] === 'api')).toHaveLength(0);
+  });
+
+  it('コマンドが入っていない（--version も失敗）: 入れるよう案内して止まる', () => {
+    const r = harness({ whoamiFails: 'Error: fake not found', versionFails: true });
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('実行できませんでした');
+  });
+
+  it('gcloud が成功でも、ログイン中のアカウントが空: ログインしていないと案内して止まる', () => {
+    const r = harness({ accountList: '\n' });
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('gcloud auth login');
+    expect(r.calls.filter((c) => c.cmd === 'vercel' && c.args[0] === 'api')).toHaveLength(0);
   });
 });
 

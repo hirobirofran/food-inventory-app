@@ -2,14 +2,15 @@
 // 関数ごとに書き下すと、理由の項目名を変えるときに、直し忘れた関数が出るため。
 // 理由はそのまま画面に出るので、値や識別子を載せない
 export type Check<T extends object = object> = ({ ok: true } & T) | { ok: false; reason: string };
-const stop = (reason: string) => ({ ok: false as const, reason });
+export const stop = (reason: string) => ({ ok: false as const, reason });
 
-// JSON として読む。読めなければ、止める理由を返す。外のコマンドの返事を読む所は、すべてここを通す
-export function parseJson(text: string): Check<{ value: unknown }> {
+// JSON として読む。外のコマンドの返事を読む所は、すべてここを通す。
+// 読めなかったときの文は、呼ぶ側がそれぞれ、何の返事かが分かるように決めるので、ここでは理由を持たない
+export function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
   try {
     return { ok: true, value: JSON.parse(text) as unknown };
   } catch {
-    return stop('返事が JSON ではありません。');
+    return { ok: false };
   }
 }
 
@@ -45,7 +46,10 @@ export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): b
 
 // 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
 function conflictReason(want: WantedEnv, have: ExistingEnv): string | undefined {
-  if (!isOwnConfigShape(have)) return '種類が Config ではありません';
+  if (!isOwnConfigShape(have)) {
+    // plain の Config は、Vercel の画面では Config と表示される。「Config ではありません」と出すと、画面と食い違って見える
+    return have.type === 'plain' ? '種類が、このスクリプトが入れる形（encrypted の Config）と違います' : '種類が Config ではありません';
+  }
   if (have.gitBranch) return 'ブランチの指定があります';
   if (have.customEnvironmentIds && have.customEnvironmentIds.length > 0) return 'カスタム環境が指定されています';
   const a = [...have.target].sort().join(',');
@@ -135,7 +139,7 @@ export const DESTINATIONS: readonly Destination[] = [
 // 名前（VERCEL_PROD_PROJECT など）は人が .env.local に手で書くので、入れ替えや、別のプロジェクトの名前の書き間違いが起きうる。
 // 逆に書くと、デモに先に書いて確かめる安全策も効かず、最初の書き込みが実際の本番に向かう。
 // 一覧を拠り所にできるのは、その相手が、Terraform（infra/terraform/service_accounts.tf）が作り、
-// オーナーが plan を見て承認して適用した物で、3 つの変数が要る相手と、ちょうど同じだから。
+// オーナーが plan を見て承認して適用した物で、WIF 用の変数が要る相手と、ちょうど同じだから。
 // 見るのは workloadIdentityUser の許可だけ。ほかの許可（SA の管理や、トークンを作る許可）は、この判断に関係しない。
 // 読み解けない物が 1 つでもあれば進まない（条件付き、別のプールや番号やチーム、属性の一部で指す principalSet:// など）。
 // 一部だけ読んで進むと、読めなかった相手が、実際は入れる先かどうかを確かめずに通してしまうため。
@@ -146,6 +150,8 @@ export const DESTINATIONS: readonly Destination[] = [
 export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
 export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
 const BORROWER_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):environment:([A-Za-z0-9_-]+)$/;
+// チームの名前の後ろ（:project:<プロジェクト>:environment:<環境>）が、BORROWER_REST と同じ形か
+const OTHER_TEAM_REST = /^[A-Za-z0-9][A-Za-z0-9._-]*:project:[A-Za-z0-9][A-Za-z0-9._-]*:environment:[A-Za-z0-9_-]+$/;
 
 // 許可の一覧は、gcloud が返した JSON の文字列のまま受ける。JSON でないときの扱いも、ここで決めるため
 export function checkBorrowers(
@@ -164,12 +170,25 @@ export function checkBorrowers(
   if (mine.some((b) => b.condition !== undefined)) return unreadable('条件が付いた許可があります');
   if (mine.some((b) => !Array.isArray(b.members) || b.members.some((m) => typeof m !== 'string'))) return unreadable('相手の形が想定と違います');
 
-  const prefix = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:${scope.teamSlug}:project:`;
+  const teamBase = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:`;
+  const prefix = `${teamBase}${scope.teamSlug}:project:`;
   const actual = new Set<string>();
+  let otherTeams = 0;
   for (const member of mine.flatMap((b) => b.members as string[])) {
     const m = member.startsWith(prefix) ? BORROWER_REST.exec(member.slice(prefix.length)) : null;
-    if (!m) return unreadable('想定と違う形の相手があります');
-    actual.add(`${m[1]}:${m[2]}`);
+    if (m) {
+      actual.add(`${m[1]}:${m[2]}`);
+    } else if (member.startsWith(teamBase) && OTHER_TEAM_REST.test(member.slice(teamBase.length))) {
+      // 番号とプールは合い、チームの名前だけが違う。VERCEL_TEAM_SLUG の書き間違いで起きる
+      otherTeams++;
+    } else {
+      return unreadable('想定と違う形の相手があります');
+    }
+  }
+  if (otherTeams > 0) {
+    // 全部がチームの名前だけの違いなら、書き間違いと分かる文で止める。一部だけなら、書き間違いと言い切れない
+    if (actual.size > 0) return unreadable('想定と違う形の相手があります');
+    return stop('VERCEL_TEAM_SLUG が、アプリのサービスアカウントを借りられる相手のチームと一致しません。VERCEL_TEAM_SLUG を確かめてください。Vercel の変数を読まずに止めます。');
   }
 
   const expectedFor = (n: Readonly<Record<ProjectRole, string>>) =>
@@ -183,21 +202,19 @@ export function checkBorrowers(
 }
 
 // プールとプロバイダが、実際に使える状態か。gcloud describe の JSON の state と disabled を見る。
-// 2 つは別の項目で、無効にしても state は ACTIVE のまま変わらない。state だけを見ると、無効にされた物を通してしまう。
+// 2 つは別の項目で、state の値は ACTIVE と DELETED だけで、無効を表す値が無い（同じページの State）。
+// state だけを見ると、無効にされた物を通してしまう。
 // 無効にされたプールではトークンの交換ができず、プロバイダも同じ（disabled の説明は
 // https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.locations.workloadIdentityPools と、
 // 同じ階層の providers のページ）。値を入れても、アプリは借りられない。
 // disabled は、有効なときは返事に出ないことがあるので、項目が無いのは有効として扱う。型が真偽値でない物は読み解けないので止める。
 // 削除の予約中（state が DELETED）の物も同じ理由で通さない。理由に、返事の中身は載せない
 export function checkWifResourceUsable(text: string, what: string): Check {
+  const unreadable = stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
   const parsed = parseJson(text);
-  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) {
-    return stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
-  }
+  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) return unreadable;
   const { state, disabled } = parsed.value as { state?: unknown; disabled?: unknown };
-  if (disabled !== undefined && typeof disabled !== 'boolean') {
-    return stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
-  }
+  if (disabled !== undefined && typeof disabled !== 'boolean') return unreadable;
   if (state !== 'ACTIVE') return stop(`GCP の${what}が、有効な状態ではありません（削除の予約中などです）。`);
   if (disabled === true) return stop(`GCP の${what}が、無効にされています。`);
   return { ok: true };
@@ -216,7 +233,7 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
 // 文書は ID を「string」とだけ書き、形を決めていない
 // （https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
 // そのため、区切りや問い合わせの記号を含まない形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ。
-// パスを組み立てる所で確かめるのは、パスに入らない ID（今回の 3 つ以外の変数）の形で止めないためと、
+// パスを組み立てる所で確かめるのは、パスに入らない ID（今回入れる変数以外の変数）の形で止めないためと、
 // パスを組み立てる所を足したときに、確かめが離れた所に残って付いてこない、ということを防ぐため
 const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
 export function envValuePath(project: string, id: string): Check<{ path: string }> {

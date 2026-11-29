@@ -11,6 +11,7 @@
     "start": "next start",
     "lint": "eslint --max-warnings 0",
     "seed:demo": "tsx --env-file=.env.local scripts/seed-demo.ts",
+    "vercel:env-wif": "tsx --env-file=.env.local scripts/vercel-env-wif.ts",
     "test": "vitest run"
   },
   "dependencies": {

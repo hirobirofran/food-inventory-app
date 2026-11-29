@@ -29,10 +29,13 @@ export type ExistingEnv = {
   value?: string;
 };
 
+// replace は、同じ名前の変数が、入れる形と違う中身で入っている物。ids は、消す相手の変数の ID。
+// 消す相手を判断の結果に持たせるのは、消してよい物（同じ名前の変数だけ）をここで決め、
+// 書き込む側が、別の物を消す道筋を持たないようにするため
 export type Decision =
   | { key: string; action: 'create' }
   | { key: string; action: 'keep' }
-  | { key: string; action: 'conflict'; reason: string };
+  | { key: string; action: 'replace'; reason: string; ids: string[] };
 
 // このスクリプトが入れる形（encrypted の Config）か。判断と、復号して値を読むかの両方がこれを使う。
 // 別々に書くと、片方だけ直して、判断では弾く物を復号しに行く（または逆）ずれが起きるため。
@@ -44,8 +47,8 @@ export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): b
   return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
 }
 
-// 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
-function conflictReason(want: WantedEnv, have: ExistingEnv): string | undefined {
+// 入れ直す理由には、値を載せない。理由はそのまま画面に出るため
+function mismatchReason(want: WantedEnv, have: ExistingEnv): string | undefined {
   if (!isOwnConfigShape(have)) {
     // plain の Config は、Vercel の画面では Config と表示される。「Config ではありません」と出すと、画面と食い違って見える
     return have.type === 'plain' ? '種類が、このスクリプトが入れる形（encrypted の Config）と違います' : '種類が Config ではありません';
@@ -60,15 +63,17 @@ function conflictReason(want: WantedEnv, have: ExistingEnv): string | undefined 
   return undefined;
 }
 
-// 食い違いを直さず知らせるのは、直す操作が上書きになり、今ある変数を壊しうるため。
+// 違う中身で入っている変数は、消して入れ直す（replace）。人が Vercel の画面で消さないと正せない作りにすると、
+// 入れる先を人の手を通さずに決める、というこのスクリプトの目的に合わないため。
+// 消す相手は、入れる変数と同じ名前の変数だけ（same は名前で絞った物）。ほかの名前の変数は、判断の結果に入らない。
 // 書き込みを伴わない関数にしているのは、実行前に何をするかを確かめ、テストできるようにするため
 export function planEnvs(wanted: readonly WantedEnv[], existing: readonly ExistingEnv[]): Decision[] {
   return wanted.map((want): Decision => {
     const same = existing.filter((e) => e.key === want.key);
     if (same.length === 0) return { key: want.key, action: 'create' };
-    if (same.length > 1) return { key: want.key, action: 'conflict', reason: '同じ名前の変数が 2 件以上あります' };
-    const reason = conflictReason(want, same[0]);
-    return reason ? { key: want.key, action: 'conflict', reason } : { key: want.key, action: 'keep' };
+    if (same.length > 1) return { key: want.key, action: 'replace', reason: '同じ名前の変数が 2 件以上あります', ids: same.map((e) => e.id) };
+    const reason = mismatchReason(want, same[0]);
+    return reason ? { key: want.key, action: 'replace', reason, ids: [same[0].id] } : { key: want.key, action: 'keep' };
   });
 }
 
@@ -243,6 +248,16 @@ export function envValuePath(project: string, id: string): Check<{ path: string 
     return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
   }
   return { ok: true, path: `/v1/projects/${project}/env/${id}` };
+}
+
+// 変数を消す API のパス。ID の確かめは envValuePath と同じ理由（ID は Vercel の返事から取った外の値で、パスの 1 区切りに入る）。
+// 消す API は v9。値を復号して読む API（v1）とはバージョンが違う
+// （https://vercel.com/docs/rest-api/projects/remove-an-environment-variable の DELETE /v9/projects/{idOrName}/env/{id}）
+export function envDeletePath(project: string, id: string): Check<{ path: string }> {
+  if (!ENV_ID_SHAPE.test(id)) {
+    return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
+  }
+  return { ok: true, path: `/v9/projects/${project}/env/${id}` };
 }
 
 // 変数の行の形を、入口で確かめて、判断に使う形にそろえる。一覧の返事と、手元の記録（下の parseRecord）の両方が通る。

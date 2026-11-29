@@ -9,6 +9,7 @@ import {
   createFailures,
   DESTINATIONS,
   diffUntouched,
+  envDeletePath,
   envValuePath,
   isOwnConfigShape,
   parseArgs,
@@ -213,8 +214,8 @@ function readList(ctx: Ctx, scope: string, project: string): ExistingEnv[] {
 
 // 一覧の value は、Config でも暗号文のまま。同じ名前の変数だけ、1 件ずつ復号して読む。
 // 全件を復号しないのは、今回の判断に要らない Secret 以外の値まで読み出さないため。
-// 入れる形でない物と、同じ名前が 2 件以上ある物は、判断が値を見ずに食い違いにするので、復号しない
-// （復号が失敗すると、本当の理由の食い違いでなく復号の失敗で止まってしまうため）。
+// 入れる形でない物と、同じ名前が 2 件以上ある物は、判断が値を見ずに入れ直しにするので、復号しない
+// （復号が失敗すると、本当の理由の入れ直しでなく復号の失敗で止まってしまうため）。
 // 一覧の読み取りと分けてあるのは、書き込みの後に復号だけが失敗しても、
 // 前からあった変数の前後の比べ（一覧だけで足りる）は済ませてから止めるため
 function decryptOwn(ctx: Ctx, scope: string, project: string, envs: readonly ExistingEnv[], ownKeys: readonly string[]): ExistingEnv[] {
@@ -248,11 +249,16 @@ function describeTargets(targets: readonly string[]): string {
 // 書き込みの前の確かめ（check と apply）の行。書き込みの後の行は、reportAfterWrite
 function report(ctx: Ctx, project: Project, decisions: Decision[], phase: 'check' | 'apply') {
   const createText = { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る' };
+  // 理由に値は載らない（planEnvs）。消す件数は、2 件以上あるときに、何を消すかが分かるよう出す
+  const replaceText = {
+    check: '--apply を付けて動かすと、消して入れ直す',
+    apply: '消して入れ直す',
+  };
   for (const d of decisions) {
     const where = `${project.label}の ${describeTargets(project.environments)}`;
     if (d.action === 'create') ctx.deps.log(`${d.key}（${where}）: ${createText[phase]}`);
     else if (d.action === 'keep') ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている。何もしない`);
-    else ctx.deps.log(`${d.key}（${where}）: 食い違いがある（${d.reason}）。直さずに止める`);
+    else ctx.deps.log(`${d.key}（${where}）: 違う中身で入っている（${d.reason}。同じ名前の変数 ${d.ids.length} 件）。${replaceText[phase]}`);
   }
 }
 
@@ -262,15 +268,29 @@ function report(ctx: Ctx, project: Project, decisions: Decision[], phase: 'check
 // - 成功の返事が来たのに、入っていない物（書いたのに入っていない）
 // - 書き込みの前には決めたとおりに入っていて、送ろうとしていない物（前からあったのに、入っていない）
 // 入っている物も、読み戻しでは、この実行で書いた物を含む。「何もしない」と出すと、書いていないように読めるので、言い方を変える
-function reportAfterWrite(ctx: Ctx, project: Project, decisions: Decision[], createKeys: ReadonlySet<string>, sent: readonly string[], wroteOk: boolean) {
+function reportAfterWrite(
+  ctx: Ctx,
+  project: Project,
+  decisions: Decision[],
+  writeKeys: ReadonlySet<string>,
+  sent: readonly string[],
+  wroteOk: boolean,
+  removed: readonly string[],
+) {
   const where = `${project.label}の ${describeTargets(project.environments)}`;
   for (const d of decisions) {
     if (d.action === 'keep') {
       ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている（この実行で書いた物を含む）`);
-    } else if (d.action === 'conflict') {
-      ctx.deps.log(`${d.key}（${where}）: 食い違いがある（${d.reason}）。直さずに止める`);
-    } else if (!createKeys.has(d.key)) {
+    } else if (d.action === 'replace') {
+      // 入れ直す対象で、まだ違う中身のまま。消す前に止まったのか、消して作った後も違うのかを分ける
+      if (!writeKeys.has(d.key)) ctx.deps.log(`${d.key}（${where}）: 書き込みの前には決めたとおりに入っていたが、読み戻すと、違う中身になっている（${d.reason}）`);
+      else if (sent.includes(d.key)) ctx.deps.log(`${d.key}（${where}）: 消して作ったのに、読み戻すと違う中身で入っている（${d.reason}）`);
+      else ctx.deps.log(`${d.key}（${where}）: 入れ直しが終わる前に止まったので、違う中身のまま（${d.reason}）`);
+    } else if (!writeKeys.has(d.key)) {
       ctx.deps.log(`${d.key}（${where}）: 書き込みの前には決めたとおりに入っていたが、読み戻すと入っていない`);
+    } else if (removed.includes(d.key) && !sent.includes(d.key)) {
+      // 消した後の作成が失敗した変数。次に動かすと、無い変数として作る（planEnvs の create）
+      ctx.deps.log(`${d.key}（${where}）: 消しましたが、作れていません。今は入っていません。もう一度動かすと、無い変数として作ります`);
     } else if (wroteOk || sent.includes(d.key)) {
       ctx.deps.log(`${d.key}（${where}）: 書いたのに入っていない`);
     } else {
@@ -292,9 +312,23 @@ function fileStep<T>(fn: () => T): T {
   }
 }
 
+// 書く変数。replaceIds は、先に消す、同じ名前の変数の ID（無ければ空）
+type WriteItem = { want: WantedEnv; replaceIds: readonly string[] };
+
+// 違う中身で入っている変数を消す。消す相手は、一覧から読んだ ID で指す（名前では指せない API のため）。
+// vercel api は、DELETE のとき、確認の質問で止まる。この確認は、人が打ち間違えて消すのを防ぐ物で、
+// ここでは、消す相手を判断の結果（同じ名前の変数だけ）から決めているので、質問を飛ばす指定を付ける
+// （vercel api --help の --dangerously-skip-permissions）。返事の本文は使わない。消えたかは、後の読み戻しで確かめる
+function removeEnv(ctx: Ctx, scope: string, project: string, key: string, id: string): void {
+  const path = envDeletePath(project, id);
+  if (!path.ok) die(path.reason);
+  const r = exec(ctx, 'vercel', ['api', path.path, '--scope', scope, '-X', 'DELETE', '--dangerously-skip-permissions']);
+  if (!r.ok) die(`Vercel の変数を消す呼び出しに失敗しました（${key}）。`, pickErrorLine(r.stderr));
+}
+
 // 失敗は Stop で投げる。呼ぶ側（applyProject）が attempt で受けて、読み戻しと前後の比べを済ませてから止める。
-// 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく
-function post(ctx: Ctx, scope: string, project: string, wanted: WantedEnv[], sent: string[]): void {
+// 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく。消し終えた変数の名前は removed
+function post(ctx: Ctx, scope: string, project: string, items: readonly WriteItem[], sent: string[], removed: string[]): void {
   // 値を引数やログに残さないため、本文は一時フォルダのファイルで渡し、終わったら消す（途中で止まっても finally で消す）。
   // mode で本人だけが読めるのは macOS と Linux。Windows では mode の読み取りの区別が効かず
   // （https://nodejs.org/api/fs.html#file-modes）、読める人は一時フォルダ（ユーザーごとのフォルダ）の権限で決まる。
@@ -319,7 +353,13 @@ function post(ctx: Ctx, scope: string, project: string, wanted: WantedEnv[], sen
     // 直すかどうかの判定が配列を外している:
     // https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/client.ts の isJSONObject）。
     // 途中の 1 件で止まっても、入った物は次の実行で「入っている」と判断され、残りだけを入れる
-    for (const w of wanted) {
+    // 変数ごとに、消してから作る。違う中身の物が残ったまま作ると、upsert を付けない作成は、
+    // 同じ名前・同じ入れ先の物があるとき断られる（付けると上書きになるので付けない。上のとおり）。
+    // 全部を消してから全部を作る順にしないのは、消えている時間を、変数ごとの短い間にするため。
+    // 消した後の作成が失敗すると、その変数は無い状態になるが、次の実行が、無い変数として作る
+    for (const { want: w, replaceIds } of items) {
+      for (const id of replaceIds) removeEnv(ctx, scope, project, w.key, id);
+      if (replaceIds.length > 0) removed.push(w.key);
       const body = { key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target };
       fileStep(() => writeFileSync(filePath, JSON.stringify(body), { mode: 0o600 }));
       const result = vercelJson(ctx, scope, `/v10/projects/${project}/env`, {
@@ -427,10 +467,21 @@ function recheck(ctx: Ctx, scope: string, p: Checked, ownKeys: readonly string[]
 // 1 つのプロジェクトに、書く → 読み戻して確かめる。確かめられなければ、die で止まる（戻れば、このプロジェクトは確かめ済み）。
 // rest は、このプロジェクトの後に書くはずだったプロジェクト。書き込みをしたかを返す（次のプロジェクトを読み直すかの判断に使う）
 function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string[], ownKeys: readonly string[]): boolean {
-  const createKeys = new Set(p.plan.filter((d) => d.action === 'create').map((d) => d.key));
-  const toCreate = p.wanted.filter((w) => createKeys.has(w.key));
+  const writeKeys = new Set(p.plan.filter((d) => d.action !== 'keep').map((d) => d.key));
+  const items: WriteItem[] = p.wanted
+    .filter((w) => writeKeys.has(w.key))
+    .map((w) => {
+      const d = p.plan.find((x) => x.key === w.key);
+      const replaceIds = d?.action === 'replace' ? d.ids : [];
+      // 消す相手は、書き込む前に読んだ一覧に、同じ名前で載っていた物だけ。判断が作った物でも、ここで改めて確かめる。
+      // 別の名前の変数を消す道筋が、判断の誤りだけで開かないようにするため
+      for (const id of replaceIds) {
+        if (!p.before.some((e) => e.id === id && e.key === w.key)) die(`${p.label}: 消す相手が、入れる変数と同じ名前の変数ではありません。作りの誤りなので、何も書かずに止めます。`);
+      }
+      return { want: w, replaceIds };
+    });
   // 書かなければ、読み戻して比べる前後が無い。全部そのままであることは、書く直前の判断で確かめてある
-  if (toCreate.length === 0) {
+  if (items.length === 0) {
     ctx.deps.log(`${p.label}は、どれも決めたとおりに入っていたので、書かずに済ませました（書いていないので、読み戻しもしていません）。`);
     return false;
   }
@@ -439,7 +490,8 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   // 書き込みが途中で失敗しても、すぐには止めず、読み戻しと前後の比べを済ませてから止める。
   // 次の実行は、途中まで書いた後の状態を「前」として取り直すので、前からあった変数が変わったかは、ここと記録でしか確かめられないため
   const sent: string[] = [];
-  const wrote = attempt(() => post(ctx, scope, p.id, toCreate, sent));
+  const removed: string[] = [];
+  const wrote = attempt(() => post(ctx, scope, p.id, items, sent, removed));
   const postProblem = wrote.ok ? [] : [wrote.reason];
   const wroteText = wrote.ok ? `${p.label}に書き込みました` : `${p.label}に、途中まで書き込みました`;
   const restLine = rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : undefined;
@@ -469,18 +521,22 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   const decisions = planEnvs(p.wanted, decrypted.value);
   const problems: string[] = [...postProblem];
   // 書き込みが途中で失敗したときは、送っていない変数が入っていないのは当然。
-  // 送ろうとした変数は、成功の返事が来た物が入っていないか違うなら、または食い違いがあるなら、入れたはずの状態と違う
-  // （送信に失敗した変数が、実際には別の形で入っていることもあるので、食い違いは送った送らないによらず異常）。
-  // 送ろうとしなかった変数（書き込みの前には決めたとおりに入っていた物）は、決めたとおりのままのはず
-  const notAsWritten = decisions.filter(
-    (d) => createKeys.has(d.key) && (d.action === 'conflict' || (d.action === 'create' && (wrote.ok || sent.includes(d.key)))),
-  );
-  const ownChanged = decisions.filter((d) => !createKeys.has(d.key) && d.action !== 'keep');
+  // 成功の返事が来た変数（書き込み全体が成功したなら全部）は、決めたとおりに入っているはず。
+  // 送ろうとしなかった変数（書き込みの前には決めたとおりに入っていた物）は、決めたとおりのままのはず。
+  // 返事が来ていない変数のうち、入れ直す物は、まだ違う中身のままか、消えているかのどちらもありうる。
+  // ただし、無い変数として作るはずだった物が、違う中身で入っていたなら、想定と違う
+  // （送信に失敗した変数が、実際には別の形で入っていることもあるため）
+  const notAsWritten = decisions.filter((d) => {
+    if (!writeKeys.has(d.key) || d.action === 'keep') return false;
+    if (wrote.ok || sent.includes(d.key)) return true;
+    return d.action === 'replace' && p.plan.find((x) => x.key === d.key)?.action === 'create';
+  });
+  const ownChanged = decisions.filter((d) => !writeKeys.has(d.key) && d.action !== 'keep');
   if (notAsWritten.length > 0) problems.push(`${p.label}で、読み戻した結果が、入れたはずの状態と違います。`);
   if (ownChanged.length > 0) {
     problems.push(`${p.label}で、書き込みの前には決めたとおりに入っていた変数が、読み戻すと、決めたとおりでなくなっています：${ownChanged.map((d) => d.key).join(', ')}`);
   }
-  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, createKeys, sent, wrote.ok);
+  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, writeKeys, sent, wrote.ok, removed);
   // 変わっていたときは必ず出す。変わっていないことは、書き込みが失敗したときだけ出す（成功したときは、最後の行に含まれる）
   if (changed.length > 0 || !wrote.ok) problems.push(changedLine);
   if (problems.length > 0) die(...problems, closing);
@@ -576,10 +632,6 @@ function main(ctx: Ctx) {
   });
   checked.forEach((p) => report(ctx, p, p.plan, args.apply ? 'apply' : 'check'));
 
-  // 片方だけ入った状態を作らないため、どこか 1 つでも食い違いがあれば、どちらにも書かずに止まる
-  if (checked.some((p) => p.plan.some((d) => d.action === 'conflict'))) {
-    die('食い違いがあるため、何も書かずに止めました。Vercel の画面で、その変数を確かめてください（このスクリプトは直しません）。');
-  }
   if (!args.apply) {
     ctx.deps.log('確かめるだけで終わりました。書き込みはしていません。書き込むには --apply を付けて動かします。');
     return;

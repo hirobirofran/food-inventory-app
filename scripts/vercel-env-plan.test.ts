@@ -6,6 +6,7 @@ import {
   checkWifResourceUsable,
   createFailures,
   diffUntouched,
+  envDeletePath,
   envValuePath,
   isOwnConfigShape,
   parseArgs,
@@ -66,8 +67,8 @@ describe('planEnvs', () => {
     expect(plan.map((d) => d.action)).toEqual(['keep', 'create']);
   });
 
-  // 直さずに止まるべき食い違い。直す操作は上書きになり、今ある変数を壊しうるため
-  const conflicts: [string, Partial<ExistingEnv>][] = [
+  // 消して入れ直す、違う中身の物。違う点の種類ごとに 1 つ
+  const mismatches: [string, Partial<ExistingEnv>][] = [
     ['値が違う', { value: 'other' }],
     ['値を読めない', { value: undefined }],
     ['入れる先が多い', { target: ['production', 'preview'] }],
@@ -80,9 +81,9 @@ describe('planEnvs', () => {
     ['カスタム環境あり', { customEnvironmentIds: ['env-x'] }],
   ];
 
-  it.each(conflicts)('%s なら、食い違いにする', (_name, over) => {
-    const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', ...over })]);
-    expect(plan[0].action).toBe('conflict');
+  it.each(mismatches)('%s なら、入れ直しにする。消す相手は、その変数の ID だけ', (_name, over) => {
+    const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', id: 'id-a', ...over })]);
+    expect(plan[0]).toMatchObject({ action: 'replace', ids: ['id-a'] });
   });
 
   it('カスタム環境が空の配列なら、そのままにする', () => {
@@ -90,22 +91,33 @@ describe('planEnvs', () => {
     expect(plan[0].action).toBe('keep');
   });
 
-  it('同じ名前が 2 件以上あれば、食い違いにする', () => {
-    const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A' }), existing({ key: 'FAKE_A', id: 'other-id' })]);
-    expect(plan[0].action).toBe('conflict');
+  it('同じ名前が 2 件以上あれば、入れ直しにして、2 件とも消す相手にする', () => {
+    const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_A', id: 'id-2' })]);
+    expect(plan[0]).toMatchObject({ action: 'replace', ids: ['id-1', 'id-2'] });
+  });
+
+  it('消す相手に、入れる変数と別の名前の変数は入らない（中身が違っても、種類が違っても）', () => {
+    const plan = planEnvs(wanted, [
+      existing({ key: 'FAKE_A', id: 'id-a', value: 'other' }),
+      existing({ key: 'FAKE_UNRELATED', id: 'id-x', value: 'other' }),
+      existing({ key: 'FAKE_UNRELATED_2', id: 'id-y', type: 'plain', visibility: undefined }),
+      existing({ key: 'FAKE_B_LIKE', id: 'id-z' }),
+    ]);
+    const ids = plan.flatMap((d) => (d.action === 'replace' ? d.ids : []));
+    expect(ids).toEqual(['id-a']);
   });
 
   it('plain の食い違いは、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
     const reasonOf = (over: Partial<ExistingEnv>) => {
       const d = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', ...over })])[0];
-      return d.action === 'conflict' ? d.reason : '';
+      return d.action === 'replace' ? d.reason : '';
     };
     expect(reasonOf({ type: 'plain', visibility: 'config' })).not.toContain('Config ではありません');
     expect(reasonOf({ type: 'plain', visibility: 'config' })).toContain('encrypted の Config');
     expect(reasonOf({ type: 'sensitive', visibility: 'secret', value: undefined })).toContain('Config ではありません');
   });
 
-  it('食い違いの理由に、値を含めない', () => {
+  it('入れ直しの理由に、値を含めない', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', value: 'existing-fake-value' })]);
     expect(JSON.stringify(plan)).not.toContain('existing-fake-value');
     expect(JSON.stringify(plan)).not.toContain('value-a');
@@ -374,6 +386,16 @@ describe('envValuePath', () => {
   // パスの区切りや問い合わせの部分を変え、別の API を呼んでしまう形
   it.each([[''], ['a/b'], ['a?b'], ['a&b'], ['a b'], ['..'], ['a#b'], ['a%2Fb']])('ID が %j なら、止める', (id) => {
     expect(envValuePath('fake-project', id).ok).toBe(false);
+  });
+});
+
+describe('envDeletePath', () => {
+  it('区切りや問い合わせの記号を含まない ID なら、消す API のパスを返す', () => {
+    expect(envDeletePath('fake-project', 'fake_ID-1')).toEqual({ ok: true, path: '/v9/projects/fake-project/env/fake_ID-1' });
+  });
+
+  it.each([[''], ['a/b'], ['a?b'], ['a&b'], ['a b'], ['..'], ['a#b'], ['a%2Fb']])('ID が %j なら、止める', (id) => {
+    expect(envDeletePath('fake-project', id).ok).toBe(false);
   });
 });
 

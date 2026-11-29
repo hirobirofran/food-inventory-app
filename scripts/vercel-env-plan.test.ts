@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  checkBorrowers,
+  checkBorrowers as checkBorrowersText,
   checkProjectsDiffer,
+  checkWifResourceUsable,
   createFailures,
   diffUntouched,
   envValuePath,
   isOwnConfigShape,
   parseArgs,
+  parseJson,
   pickErrorLine,
   planEnvs,
   readEnvList,
@@ -335,6 +337,8 @@ describe('checkBorrowers', () => {
   const policy = (members: unknown, extra: object = {}) => ({
     bindings: [{ role: 'roles/iam.serviceAccountAdmin', members: ['serviceAccount:fake@example.invalid'] }, { role, members, ...extra }],
   });
+  // 本体は gcloud が返した文字列を受ける。テストは、読みやすいよう、値で書いて文字列にして渡す
+  const checkBorrowers = (p: unknown, sc: typeof scope, n: typeof names) => checkBorrowersText(JSON.stringify(p), sc, n);
   const reason = (r: ReturnType<typeof checkBorrowers>) => (r.ok ? '' : r.reason);
 
   it('入れる先と過不足なく一致すれば、進む（並びが違っても）', () => {
@@ -387,6 +391,14 @@ describe('checkBorrowers', () => {
     expect(checkBorrowers(policy([1]), scope, names).ok).toBe(false);
   });
 
+  it('許可の一覧が JSON でないと止まる（何も書かない）', () => {
+    for (const text of ['', 'not json', '{"bindings": [']) {
+      const r = checkBorrowersText(text, scope, names);
+      expect(r.ok).toBe(false);
+      expect(reason(r)).toContain('JSON ではありません');
+    }
+  });
+
   it('ほかの役割の相手は見ない', () => {
     const p = policy(good);
     p.bindings.push({ role: 'roles/iam.serviceAccountTokenCreator', members: ['user:fake@example.invalid'] });
@@ -396,5 +408,46 @@ describe('checkBorrowers', () => {
   it('止める文に、名前や番号を載せない', () => {
     const r = checkBorrowers(policy([...good, 'user:fake@example.invalid']), scope, names);
     for (const v of ['fake-prod', 'fake-demo', 'fake-team', '000111222333', 'fake-pool']) expect(reason(r)).not.toContain(v);
+  });
+});
+
+describe('parseJson', () => {
+  it('読めれば値を返し、読めなければ理由を返す', () => {
+    expect(parseJson('{"a":1}')).toEqual({ ok: true, value: { a: 1 } });
+    expect(parseJson('null')).toEqual({ ok: true, value: null });
+    expect(parseJson('not json').ok).toBe(false);
+  });
+});
+
+describe('checkWifResourceUsable', () => {
+  const reason = (r: ReturnType<typeof checkWifResourceUsable>) => (r.ok ? '' : r.reason);
+  const name = 'projects/000111222333/locations/global/workloadIdentityPools/fake-pool';
+
+  it('state が ACTIVE で、disabled が無い・false なら進む', () => {
+    expect(checkWifResourceUsable(JSON.stringify({ name, state: 'ACTIVE' }), 'プール')).toEqual({ ok: true });
+    expect(checkWifResourceUsable(JSON.stringify({ name, state: 'ACTIVE', disabled: false }), 'プール')).toEqual({ ok: true });
+  });
+
+  it('state が ACTIVE でも、disabled が true なら止まる（2 つは別の項目）', () => {
+    const r = checkWifResourceUsable(JSON.stringify({ name, state: 'ACTIVE', disabled: true }), 'プロバイダ');
+    expect(r.ok).toBe(false);
+    expect(reason(r)).toContain('プロバイダ');
+    expect(reason(r)).toContain('無効');
+  });
+
+  it('state が ACTIVE でなければ止まる（削除の予約中など。state が無いときも）', () => {
+    expect(checkWifResourceUsable(JSON.stringify({ name, state: 'DELETED' }), 'プール').ok).toBe(false);
+    expect(checkWifResourceUsable(JSON.stringify({ name }), 'プール').ok).toBe(false);
+  });
+
+  it('読み解けない返事は、確かめきれないので止まる', () => {
+    for (const text of ['', 'ACTIVE', 'null', '[]x', JSON.stringify({ state: 'ACTIVE', disabled: 'yes' })]) {
+      expect(checkWifResourceUsable(text, 'プール').ok).toBe(false);
+    }
+  });
+
+  it('止める文に、返事の中身（名前や番号）を載せない', () => {
+    const r = checkWifResourceUsable(JSON.stringify({ name, state: 'ACTIVE', disabled: true }), 'プール');
+    for (const v of ['fake-pool', '000111222333']) expect(reason(r)).not.toContain(v);
   });
 });

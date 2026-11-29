@@ -1,3 +1,18 @@
+// 「通った」か「理由を付けて止まる」かを返す、判断の関数の戻り値。止まる側の形をここ 1 か所に置く。
+// 関数ごとに書き下すと、理由の項目名を変えるときに、直し忘れた関数が出るため。
+// 理由はそのまま画面に出るので、値や識別子を載せない
+export type Check<T extends object = object> = ({ ok: true } & T) | { ok: false; reason: string };
+const stop = (reason: string) => ({ ok: false as const, reason });
+
+// JSON として読む。読めなければ、止める理由を返す。外のコマンドの返事を読む所は、すべてここを通す
+export function parseJson(text: string): Check<{ value: unknown }> {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return stop('返事が JSON ではありません。');
+  }
+}
+
 export type WantedEnv = { key: string; value: string; target: readonly string[] };
 
 export type ExistingEnv = {
@@ -96,9 +111,9 @@ export function diffUntouched(
 // 書いた後では戻せないので、Vercel を読む前に、名前の比べだけで止める（scripts/seed-guard.ts と同じ考え方）。
 // この比べで防げるのは、同じ名前を 2 か所に書いた場合だけ。2 つを入れ替えた場合や、別のプロジェクトの名前を書いた場合は、
 // 下の checkBorrowers が、アプリのサービスアカウントを借りられる相手の一覧と照らして止める
-export function checkProjectsDiffer(prod: string, demo: string): { ok: true } | { ok: false; reason: string } {
+export function checkProjectsDiffer(prod: string, demo: string): Check {
   if (prod === demo) {
-    return { ok: false, reason: 'VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が同じです。本番とデモの取り違えを防ぐため、何も読まずに止めます。' };
+    return stop('VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が同じです。本番とデモの取り違えを防ぐため、何も読まずに止めます。');
   }
   return { ok: true };
 }
@@ -110,7 +125,8 @@ export function checkProjectsDiffer(prod: string, demo: string): { ok: true } | 
 // 本番プロジェクトの Preview には入れない。本番用プレビューは動かさず、アプリの SA を借りられる相手にも入れていないため
 // （docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
 export type ProjectRole = 'prod' | 'demo';
-export const DESTINATIONS: readonly { role: ProjectRole; label: string; environments: readonly string[] }[] = [
+export type Destination = { role: ProjectRole; label: string; environments: readonly string[] };
+export const DESTINATIONS: readonly Destination[] = [
   { role: 'demo', label: 'デモ', environments: ['production', 'preview'] },
   { role: 'prod', label: '本番', environments: ['production'] },
 ];
@@ -131,12 +147,16 @@ export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
 export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
 const BORROWER_REST = /^([A-Za-z0-9][A-Za-z0-9._-]*):environment:([A-Za-z0-9_-]+)$/;
 
+// 許可の一覧は、gcloud が返した JSON の文字列のまま受ける。JSON でないときの扱いも、ここで決めるため
 export function checkBorrowers(
-  policy: unknown,
+  policyText: string,
   scope: BorrowerScope,
   names: Readonly<Record<ProjectRole, string>>,
-): { ok: true } | { ok: false; reason: string } {
-  const unreadable = (what: string) => ({ ok: false as const, reason: `アプリのサービスアカウントの許可の一覧を読み解けません（${what}）。確かめきれないので、何も書かずに止めます。` });
+): Check {
+  const unreadable = (what: string) => stop(`アプリのサービスアカウントの許可の一覧を読み解けません（${what}）。確かめきれないので、何も書かずに止めます。`);
+  const parsed = parseJson(policyText);
+  if (!parsed.ok) return unreadable('返事が JSON ではありません');
+  const policy = parsed.value;
   const bindings = (policy as { bindings?: unknown } | null)?.bindings;
   if (!Array.isArray(bindings)) return unreadable('返事の形が想定と違います');
   const mine = bindings.filter((b) => (b as { role?: unknown } | null)?.role === WORKLOAD_IDENTITY_USER_ROLE) as { members?: unknown; condition?: unknown }[];
@@ -157,12 +177,30 @@ export function checkBorrowers(
   const same = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((x) => b.has(x));
   if (same(actual, expectedFor(names))) return { ok: true };
   if (same(actual, expectedFor({ prod: names.demo, demo: names.prod }))) {
-    return { ok: false, reason: 'VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が、逆に書かれています。Vercel の変数を読まずに止めます。' };
+    return stop('VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT が、逆に書かれています。Vercel の変数を読まずに止めます。');
   }
-  return {
-    ok: false,
-    reason: '入れようとしているプロジェクトと環境が、アプリのサービスアカウントを借りられる相手と一致しません。VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT を確かめてください。Vercel の変数を読まずに止めます。',
-  };
+  return stop('入れようとしているプロジェクトと環境が、アプリのサービスアカウントを借りられる相手と一致しません。VERCEL_PROD_PROJECT と VERCEL_DEMO_PROJECT を確かめてください。Vercel の変数を読まずに止めます。');
+}
+
+// プールとプロバイダが、実際に使える状態か。gcloud describe の JSON の state と disabled を見る。
+// 2 つは別の項目で、無効にしても state は ACTIVE のまま変わらない。state だけを見ると、無効にされた物を通してしまう。
+// 無効にされたプールではトークンの交換ができず、プロバイダも同じ（disabled の説明は
+// https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.locations.workloadIdentityPools と、
+// 同じ階層の providers のページ）。値を入れても、アプリは借りられない。
+// disabled は、有効なときは返事に出ないことがあるので、項目が無いのは有効として扱う。型が真偽値でない物は読み解けないので止める。
+// 削除の予約中（state が DELETED）の物も同じ理由で通さない。理由に、返事の中身は載せない
+export function checkWifResourceUsable(text: string, what: string): Check {
+  const parsed = parseJson(text);
+  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) {
+    return stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
+  }
+  const { state, disabled } = parsed.value as { state?: unknown; disabled?: unknown };
+  if (disabled !== undefined && typeof disabled !== 'boolean') {
+    return stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
+  }
+  if (state !== 'ACTIVE') return stop(`GCP の${what}が、有効な状態ではありません（削除の予約中などです）。`);
+  if (disabled === true) return stop(`GCP の${what}が、無効にされています。`);
+  return { ok: true };
 }
 
 // 既定を「確かめるだけ」にするのは、引数の打ち間違いや、npm run で -- を忘れた（npm が引数を渡さない）ときに、
@@ -181,35 +219,35 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
 // パスを組み立てる所で確かめるのは、パスに入らない ID（今回の 3 つ以外の変数）の形で止めないためと、
 // パスを組み立てる所を足したときに、確かめが離れた所に残って付いてこない、ということを防ぐため
 const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
-export function envValuePath(project: string, id: string): { ok: true; path: string } | { ok: false; reason: string } {
+export function envValuePath(project: string, id: string): Check<{ path: string }> {
   if (!ENV_ID_SHAPE.test(id)) {
-    return { ok: false, reason: 'Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。' };
+    return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
   }
   return { ok: true, path: `/v1/projects/${project}/env/${id}` };
 }
 
 // 一覧の API の返事を、判断に使う形にそろえる。返事の形は
 // https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
-export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | { ok: false; reason: string } {
+export function readEnvList(body: unknown): Check<{ envs: ExistingEnv[] }> {
   const b = (body ?? {}) as {
     envs?: unknown;
     hiddenProductionEnvCount?: unknown;
     pagination?: { next?: unknown } | null;
   };
-  if (!Array.isArray(b.envs)) return { ok: false, reason: 'Vercel の変数の一覧の形が想定と違います。' };
+  if (!Array.isArray(b.envs)) return stop('Vercel の変数の一覧の形が想定と違います。');
   // 見えない変数があると、同じ名前が既にあるかを確かめきれない
   if (b.hiddenProductionEnvCount) {
-    return { ok: false, reason: 'この権限では読めない Production の変数があります。確かめきれないので止めます。' };
+    return stop('この権限では読めない Production の変数があります。確かめきれないので止めます。');
   }
   // 次のページがあると、そこにある変数を見落とし、前後の比べが一部だけになる
   if (b.pagination?.next != null) {
-    return { ok: false, reason: 'Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。' };
+    return stop('Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。');
   }
   const rows = b.envs as Record<string, unknown>[];
   // ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。文字列でない ID が混ざると、
   // 別々の行が同じ鍵になり、変化を見落としうる
   if (rows.some((e) => typeof e.id !== 'string')) {
-    return { ok: false, reason: 'Vercel の変数の一覧に、想定と違う形の ID があります。確かめきれないので止めます。' };
+    return stop('Vercel の変数の一覧に、想定と違う形の ID があります。確かめきれないので止めます。');
   }
   const envs = rows.map(
     (e): ExistingEnv => ({

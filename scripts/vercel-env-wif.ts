@@ -6,7 +6,8 @@ import { execute, type Run } from './vercel-env-flow';
 // テストで動かせるようにするため（本物の Vercel と GCP を動かさずに、途中で失敗したときの動きを確かめる）。
 // 引数の形（SAFE_ARG）は流れの側が確かめた後なので、ここでは Windows 向けに囲むだけ
 
-// 値は引数に載せない（本文はファイルで渡す）。Windows では .cmd を呼ぶためシェル経由にする
+// Vercel に送る本文（値）は、引数に載せず、ファイルで渡す。プールとプロバイダの ID は、リポジトリにある公開の値なので、
+// 存在を確かめる gcloud の引数に載る。Windows では .cmd を呼ぶためシェル経由にする
 function run(cmd: string, args: string[], opts: { cwd?: string } = {}): Run {
   const result =
     process.platform === 'win32'

@@ -43,8 +43,11 @@ const PROVIDER_ID = 'vercel';
 // Windows では .cmd を呼ぶためにシェル経由で起動する。引数を文字列に連結するため、通る形をここで限る
 const NAME_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-// 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った変数の ID（envValuePath で形を確かめる）だけ。
+// 引数は、スクリプトが組み立てた物、上の形を通った識別子、Vercel の返事から取った ID だけ。
+// 返事から取った ID は、変数の ID（envValuePath と envDeletePath が形を確かめる）と、プロジェクトの ID（resolveProject が形を確かめる）。
 // 環境で決まるパス（一時フォルダ）は載せない（post を参照）。
+// = ( ) は gcloud の --format=value(account) などに、@ はアカウントのメールアドレスに要る。
+// ? & + は、今の引数のどれにも要らない。ID の形は別に絞ってあるので害は無いが、通す理由も無いので、次に引数を足すときに要るかを見直す。
 // \ と空白は、どの引数にも要らないので通さない。末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
 const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()]+$/;
 
@@ -245,11 +248,22 @@ function describeTargets(targets: readonly string[]): string {
   return targets.map((t) => names[t] ?? t).join('・');
 }
 
+// 消す行の、いまの入れる先・ブランチの指定・種類。値と ID は載せない。
+// 入れる先は、describeTargets と違い、Preview を「全ブランチ」と書かない（ブランチの指定がある行は、全ブランチではないため）。
+// 種類は、Vercel の画面の呼び方（Config か Secret）に合わせる。Secret は、消すと元の値を読み戻せない
+function describeRow(e: ExistingEnv): string {
+  const names: Record<string, string> = { production: 'Production', preview: 'Preview', development: 'Development' };
+  const targets = [...e.target.map((t) => names[t] ?? t), ...(e.customEnvironmentIds && e.customEnvironmentIds.length > 0 ? ['カスタム環境'] : [])];
+  const kind = e.type === 'sensitive' || e.visibility === 'secret' ? 'Secret' : 'Config';
+  return `入れる先は ${targets.length > 0 ? targets.join('・') : '(なし)'}、ブランチの指定は${e.gitBranch ? 'あり' : 'なし'}、種類は ${kind}`;
+}
+
 // 行の意味を文書の表で引かなくても分かるよう、何をするのかを文で出す。
 // 書き込みの前の確かめ（check と apply）の行。書き込みの後の行は、reportAfterWrite
-function report(ctx: Ctx, project: Project, decisions: Decision[], phase: 'check' | 'apply') {
+function report(ctx: Ctx, project: Project, decisions: Decision[], before: readonly ExistingEnv[], phase: 'check' | 'apply') {
   const createText = { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る' };
-  // 理由に値は載らない（planEnvs）。消す件数は、2 件以上あるときに、何を消すかが分かるよう出す
+  // 理由に値は載らない（planEnvs）。消す相手は名前だけで決まり、入れる変数の入れ先の外（Development、ブランチ指定、カスタム環境）や
+// Secret の行も含む。表示だけで、何が消えるかを確かめられるよう、消す行ごとに、入れる先・ブランチの指定・種類を出す（値と ID は出さない）
   const replaceText = {
     check: '--apply を付けて動かすと、消して入れ直す',
     apply: '消して入れ直す',
@@ -258,7 +272,13 @@ function report(ctx: Ctx, project: Project, decisions: Decision[], phase: 'check
     const where = `${project.label}の ${describeTargets(project.environments)}`;
     if (d.action === 'create') ctx.deps.log(`${d.key}（${where}）: ${createText[phase]}`);
     else if (d.action === 'keep') ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている。何もしない`);
-    else ctx.deps.log(`${d.key}（${where}）: 違う中身で入っている（${d.reason}。同じ名前の変数 ${d.ids.length} 件）。${replaceText[phase]}`);
+    else {
+      ctx.deps.log(`${d.key}（${where}）: 違う中身で入っている（${d.reason}。同じ名前の変数 ${d.ids.length} 件）。${replaceText[phase]}`);
+      d.ids.forEach((id, i) => {
+        const row = before.find((e) => e.id === id);
+        ctx.deps.log(`  消す行 ${i + 1}: ${row ? describeRow(row) : '一覧に無い'}`);
+      });
+    }
   }
 }
 
@@ -276,10 +296,15 @@ function reportAfterWrite(
   sent: readonly string[],
   wroteOk: boolean,
   removed: readonly string[],
+  partlyRemoved: readonly string[],
 ) {
   const where = `${project.label}の ${describeTargets(project.environments)}`;
   for (const d of decisions) {
-    if (d.action === 'keep') {
+    // 同じ名前の変数が 2 件以上あり、途中の削除で止まったとき。残った 1 件が決めたとおりの中身でも、消した行があるので、
+    // 「決めたとおりに入っている」や「消す前に止まった」と出すと、消した行があるのに、読者が取り違える。ほかの分岐より先に言い分ける
+    if (d.action !== 'create' && writeKeys.has(d.key) && partlyRemoved.includes(d.key) && !removed.includes(d.key)) {
+      ctx.deps.log(`${d.key}（${where}）: 同じ名前の変数のうち、消し終えた物があります。残りを消す前に止まったので、残りが入っています。作り直していません`);
+    } else if (d.action === 'keep') {
       ctx.deps.log(`${d.key}（${where}）: 決めたとおりに入っている（この実行で書いた物を含む）`);
     } else if (d.action === 'replace') {
       // 入れ直す対象で、まだ違う中身のまま。消す前に止まったのか、消して作った後も違うのかを分ける
@@ -327,8 +352,10 @@ function removeEnv(ctx: Ctx, scope: string, project: string, key: string, id: st
 }
 
 // 失敗は Stop で投げる。呼ぶ側（applyProject）が attempt で受けて、読み戻しと前後の比べを済ませてから止める。
-// 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく。消し終えた変数の名前は removed
-function post(ctx: Ctx, scope: string, project: string, items: readonly WriteItem[], sent: string[], removed: string[]): void {
+// 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく。
+// 消し終えた変数の名前は removed、1 件でも消した変数の名前は partlyRemoved。分けるのは、同じ名前が 2 件以上あって途中で止まったとき、
+// 「消し終えていないが、消した行はある」を、止まった後の表示で言い分けるため
+function post(ctx: Ctx, scope: string, project: string, items: readonly WriteItem[], sent: string[], removed: string[], partlyRemoved: string[]): void {
   // 値を引数やログに残さないため、本文は一時フォルダのファイルで渡し、終わったら消す（途中で止まっても finally で消す）。
   // mode で本人だけが読めるのは macOS と Linux。Windows では mode の読み取りの区別が効かず
   // （https://nodejs.org/api/fs.html#file-modes）、読める人は一時フォルダ（ユーザーごとのフォルダ）の権限で決まる。
@@ -359,7 +386,11 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
     // 全部を消してから全部を作る順にしないのは、消えている時間を、変数ごとの短い間にするため。
     // 消した後の作成が失敗すると、その変数は無い状態になるが、次の実行が、無い変数として作る
     for (const { want: w, replaceIds } of items) {
-      for (const id of replaceIds) removeEnv(ctx, scope, project, w.key, id);
+      for (const id of replaceIds) {
+        removeEnv(ctx, scope, project, w.key, id);
+        if (!partlyRemoved.includes(w.key)) partlyRemoved.push(w.key);
+      }
+      // 全部を消し終えた後にだけ足す。途中で止まった変数を「消した」と数えると、残った行があるのに、読み戻しの表示が、全部消えたように出る
       if (replaceIds.length > 0) removed.push(w.key);
       const body = { key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target };
       fileStep(() => writeFileSync(filePath, JSON.stringify(body), { mode: 0o600 }));
@@ -492,7 +523,8 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   // 次の実行は、途中まで書いた後の状態を「前」として取り直すので、前からあった変数が変わったかは、ここと記録でしか確かめられないため
   const sent: string[] = [];
   const removed: string[] = [];
-  const wrote = attempt(() => post(ctx, scope, p.id, items, sent, removed));
+  const partlyRemoved: string[] = [];
+  const wrote = attempt(() => post(ctx, scope, p.id, items, sent, removed, partlyRemoved));
   const postProblem = wrote.ok ? [] : [wrote.reason];
   const wroteText = wrote.ok ? `${p.label}に書き込みました` : `${p.label}に、途中まで書き込みました`;
   const restLine = rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : undefined;
@@ -537,7 +569,7 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   if (ownChanged.length > 0) {
     problems.push(`${p.label}で、書き込みの前には決めたとおりに入っていた変数が、読み戻すと、決めたとおりでなくなっています：${ownChanged.map((d) => d.key).join(', ')}`);
   }
-  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, writeKeys, sent, wrote.ok, removed);
+  if (!wrote.ok || notAsWritten.length > 0 || ownChanged.length > 0) reportAfterWrite(ctx, p, decisions, writeKeys, sent, wrote.ok, removed, partlyRemoved);
   // 変わっていたときは必ず出す。変わっていないことは、書き込みが失敗したときだけ出す（成功したときは、最後の行に含まれる）
   if (changed.length > 0 || !wrote.ok) problems.push(changedLine);
   if (problems.length > 0) die(...problems, closing);
@@ -631,7 +663,7 @@ function main(ctx: Ctx) {
     const before = decryptOwn(ctx, ids.teamId, p.id, list, ownKeys);
     return { ...p, before, plan: planEnvs(p.wanted, before) };
   });
-  checked.forEach((p) => report(ctx, p, p.plan, args.apply ? 'apply' : 'check'));
+  checked.forEach((p) => report(ctx, p, p.plan, p.before, args.apply ? 'apply' : 'check'));
 
   if (!args.apply) {
     ctx.deps.log('確かめるだけで終わりました。書き込みはしていません。書き込むには --apply を付けて動かします。');

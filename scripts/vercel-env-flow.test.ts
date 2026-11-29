@@ -171,6 +171,13 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
       // 変数の読み書きは、プロジェクトの ID と、チームの ID だけで指す。名前や slug で来たら、作り物が知らない呼び出しにする
       const m = /^\/v10\/projects\/(prj_[^/]+)\/env$/.exec(path);
       const post = args.includes('-X');
+      // 書き込みの形は、「POST で /v10/.../env」と「DELETE で /v9/.../env/<id>」の 2 つだけ。
+      // それ以外の -X 付きの呼び出し（PATCH や、復号の読み取りへの DELETE など）が、成功で返って見過ごされないよう、作り物が知らない呼び出しにする
+      if (post) {
+        const method = args[args.indexOf('-X') + 1];
+        const shaped = (method === 'POST' && /^\/v10\/projects\/prj_[^/]+\/env$/.test(path)) || (method === 'DELETE' && /^\/v9\/projects\/prj_[^/]+\/env\/[^/]+$/.test(path));
+        if (!shaped) throw new Error('作り物が知らない呼び出し: 書き込みは、変数を作る POST と、変数を消す DELETE の 2 つだけ');
+      }
       if ((m || /^\/v1\/projects\/prj_/.test(path)) && scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 変数の読み書きは、チームの ID で指す');
       if (m && post) {
         // 本文は、呼び出しの時点で、作業のフォルダから読む（呼び出しの後には消える）
@@ -205,7 +212,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
       }
       // 変数を消す。確認の質問を飛ばす指定が付いていなければ、作り物が知らない呼び出しにする（本物は質問で止まる）
       const del = /^\/v9\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
-      if (del && args.includes('DELETE')) {
+      if (del && post) {
         if (scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 消すときは、チームの ID で指す');
         if (!args.includes('--dangerously-skip-permissions')) throw new Error('作り物が知らない呼び出し: 消すときは、確認の質問を飛ばす指定が要る');
         call.deletedId = del[2];
@@ -239,6 +246,9 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
   const exitCode = execute({ recordDir, run, env: { ...IDS, ...envOver }, argv, log: (l) => out.push(l), error: (l) => err.push(l) });
   const posted = calls.filter((c) => c.body);
   const deleted = calls.filter((c) => c.deletedId !== undefined);
+  // どのテストでも、-X 付きの呼び出し（書き込み）の数が、作った数と消した数の和と一致する。
+  // 作り物が数えない書き込みが紛れても、テストが通り続けないようにするため
+  expect(calls.filter((c) => c.args.includes('-X'))).toHaveLength(posted.length + deleted.length);
   return { exitCode, calls, posted, deleted, out, err, state, recordDir };
 }
 
@@ -360,6 +370,39 @@ describe('流れ: 違う中身で入っている変数を、消して入れ直�
     expect(r.deleted.map((c) => c.deletedId)).toEqual(['id-dup-1', 'id-dup-2']);
     expect(r.posted.map((c) => c.body?.key)).toEqual([KEYS[0]]);
     expect(r.state[demo].filter((e) => e.key === KEYS[0])).toHaveLength(1);
+  });
+
+  it('同じ名前が 2 件ある: 2 件目の削除で止まったら、1 件目を消し終えたことを、止まったときの表示に出す', () => {
+    const base = withOwn(['production', 'preview']).filter((e) => e.key !== KEYS[0]);
+    const dup = [
+      ...base,
+      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-1' },
+      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-2' },
+    ];
+    const r = harness({ projects: { [demo]: dup, [prod]: withOwn(['production']) }, failDeleteAt: 1 }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.deleted.map((c) => c.deletedId)).toEqual(['id-dup-1', 'id-dup-2']);
+    expect(r.posted).toHaveLength(0);
+    expect(r.state[demo].filter((e) => e.key === KEYS[0]).map((e) => e.id)).toEqual(['id-dup-2']);
+    const text = r.out.join('\n');
+    expect(text).toContain('同じ名前の変数のうち、消し終えた物があります');
+    expect(text).not.toContain(`${KEYS[0]}（デモの Production・Preview（全ブランチ））: 決めたとおりに入っている（この実行で書いた物を含む）`);
+  });
+
+  it('引数なし: 入れ直す行ごとに、いまの入れる先・ブランチの指定・種類を出す。値と ID は出さない', () => {
+    const rows = withOwn(['production', 'preview']).map((e): Stored => {
+      if (e.key === KEYS[0]) return { ...e, target: ['development'], visibility: 'secret', type: 'sensitive' };
+      if (e.key === KEYS[1]) return { ...e, gitBranch: 'some-branch', value: 'different' } as Stored;
+      return e;
+    });
+    const r = harness({ projects: { [demo]: rows, [prod]: withOwn(['production']) } });
+    expect(r.exitCode).toBe(0);
+    const text = r.out.join('\n');
+    expect(text).toContain('消す行 1: 入れる先は Development、ブランチの指定はなし、種類は Secret');
+    expect(text).toContain('消す行 1: 入れる先は Production・Preview、ブランチの指定はあり、種類は Config');
+    expect(text).not.toContain('some-branch');
+    expect(text).not.toContain('different');
+    expect(text).not.toContain('id-');
   });
 
   it('種類・入れる先・ブランチの指定が違う変数も、消すのは同じ名前の変数だけ', () => {

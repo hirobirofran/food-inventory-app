@@ -71,6 +71,8 @@ export function planEnvs(wanted: readonly WantedEnv[], existing: readonly Existi
   return wanted.map((want): Decision => {
     const same = existing.filter((e) => e.key === want.key);
     if (same.length === 0) return { key: want.key, action: 'create' };
+    // 合う 1 件を残して他を消す、にはしない。名前だけでは、どの 1 件が決めた物かを選べず、
+    // 残した 1 件が、作る物と同じ入れ先で重なると、upsert を付けない作成が断られる（post のコメントを参照）ため、全部消して作り直す
     if (same.length > 1) return { key: want.key, action: 'replace', reason: '同じ名前の変数が 2 件以上あります', ids: same.map((e) => e.id) };
     const reason = mismatchReason(want, same[0]);
     return reason ? { key: want.key, action: 'replace', reason, ids: [same[0].id] } : { key: want.key, action: 'keep' };

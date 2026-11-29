@@ -385,6 +385,8 @@ describe('流れ: 違う中身で入っている変数を、その行だけ書�
     ['ブランチの指定がある', (e) => ({ ...e, gitBranch: 'some-branch' }) as Stored, '入れる先は Production・Preview、ブランチの指定はあり、種類は Config'],
     ['カスタム環境がある', (e) => ({ ...e, customEnvironmentIds: ['env-x'] }) as Stored, '入れる先は Production・Preview・カスタム環境、ブランチの指定はなし、種類は Config'],
     ['Secret', (e) => ({ ...e, type: 'sensitive', visibility: 'secret' }), '入れる先は Production・Preview、ブランチの指定はなし、種類は Secret'],
+    ['古い形の secret（visibility の項目が無い）', (e) => ({ ...e, type: 'secret', visibility: undefined }) as unknown as Stored, '種類は Secret'],
+    ['system', (e) => ({ ...e, type: 'system', visibility: undefined }) as unknown as Stored, '種類は Config でも Secret でもない形'],
     ['plain', (e) => ({ ...e, type: 'plain' }), '種類は Config'],
   ];
   for (const [label, change, shown] of stopCases) {

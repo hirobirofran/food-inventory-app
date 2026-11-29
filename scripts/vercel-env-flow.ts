@@ -12,6 +12,7 @@ import {
   editFailures,
   envEditPath,
   envValuePath,
+  meaningfulLines,
   needsValue,
   parseArgs,
   parseJson,
@@ -21,6 +22,7 @@ import {
   readEnvList,
   redact,
   stop,
+  VERCEL_ID_SHAPE,
   type Check,
   type Decision,
   type Destination,
@@ -48,17 +50,13 @@ const GCP_PROJECT_ID_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 // 返事から取った ID は、変数の ID（envValuePath と envEditPath が形を確かめる）と、プロジェクトの ID（resolveProject が形を確かめる）。
 // 環境で決まるパス（一時フォルダ）は載せない（post を参照）。
 // = ( ) は gcloud の --format=value(account) などに、@ はアカウントのメールアドレスに要る。
-// ? & + は、今の引数のどれにも要らない。ID の形は別に絞ってあるので害は無いが、通す理由も無いので、次に引数を足すときに要るかを見直す。
-// \ と空白は、どの引数にも要らないので通さない。末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
-const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()]+$/;
+// ? & + \ と空白は、どの引数にも要らないので通さない（& は cmd.exe でコマンドの区切りになる）。
+// 末尾の \ は、受け取る側で閉じの " と組になり、引数の切れ目が崩れうるため
+const SAFE_ARG = /^[A-Za-z0-9._\-/:=@()]+$/;
 
 // 識別子の名前と、通す形の組。有るかの確かめと形の確かめが同じ一覧を回るよう、1 か所に置く。
 // 別々に持つと、名前を足したときに片方だけ直して、有るかは確かめるが形は確かめない変数ができるため
 const SA_EMAIL_SHAPE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/;
-
-// Vercel の ID（チーム、プロジェクト）。API のパスや引数に載るので、載せる前に形を確かめる。
-// 文書は ID の形を決めていない（string とだけ書く）ので、区切りや問い合わせの記号を含まない形だけを通す
-const VERCEL_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
 
 const IDENTIFIER_SHAPES = {
   GCP_PROJECT_ID: GCP_PROJECT_ID_SHAPE,
@@ -94,8 +92,8 @@ function die(...lines: string[]): never {
 
 // Stop を、止める理由の返り値に変える。この変換は、ここ 1 か所だけにする。
 // 書き込みも、その後の読み戻しも、失敗してもすぐには止めず、そこまでにやったことと確かめられなかったことを並べて止めたいので、
-// 投げずに受ける。Stop 以外（作りの誤り）は握りつぶさない（書き込みの中の想定外は、post が Stop に変える）。
-// ただし unexpected を渡した所は、想定外の例外も、その文の理由に変えて返す。書き込みの後の読み戻しは、
+// 投げずに受ける。Stop 以外（作りの誤り）は握りつぶさない。
+// ただし unexpected を渡した所は、想定外の例外も、その文の理由に変えて返す。書き込みも、その後の読み戻しも、
 // 想定外で落ちると「書いたが確かめられていない」の案内が出ず、読者が理由の分からないままもう一度動かしてしまうため
 function attempt<T>(fn: () => T, unexpected?: string): Check<{ value: T }> {
   try {
@@ -242,21 +240,28 @@ function readExisting(ctx: Ctx, scope: string, project: string, wanted: readonly
   return decryptOwn(ctx, scope, project, readList(ctx, scope, project), wanted);
 }
 
+// Vercel の画面の、入れる先の呼び方
+const TARGET_NAMES: Record<string, string> = { production: 'Production', preview: 'Preview', development: 'Development' };
+const targetName = (t: string) => TARGET_NAMES[t] ?? t;
+
+// 入れる先として出すときは、ブランチを絞らずに入れるので、Preview は「全ブランチ」と書く
 function describeTargets(targets: readonly string[]): string {
-  const names: Record<string, string> = { production: 'Production', preview: 'Preview（全ブランチ）', development: 'Development' };
-  return targets.map((t) => names[t] ?? t).join('・');
+  return targets.map((t) => (t === 'preview' ? 'Preview（全ブランチ）' : targetName(t))).join('・');
 }
 
-// 種類は、Vercel の画面の呼び方（Config か Secret）に合わせる
+// 種類は、Vercel の画面の呼び方（Config か Secret）に合わせる。
+// 値を読み戻せる形（visibility が config、または項目が無い encrypted か plain）だけを Config と出す。
+// それ以外の古い形の secret や system まで Config と出すと、読めない行を読める行と取り違えさせるため
 function describeKind(e: ExistingEnv): string {
-  return e.type === 'sensitive' || e.visibility === 'secret' ? 'Secret' : 'Config';
+  if (e.type === 'sensitive' || e.type === 'secret' || e.visibility === 'secret') return 'Secret';
+  if (e.visibility === 'config' || (e.visibility === undefined && (e.type === 'encrypted' || e.type === 'plain'))) return 'Config';
+  return 'Config でも Secret でもない形';
 }
 
 // 行の、いまの入れる先・ブランチの指定・種類。値と ID は載せない。
 // 入れる先は、describeTargets と違い、Preview を「全ブランチ」と書かない（ブランチの指定がある行は、全ブランチではないため）
 function describeRow(e: ExistingEnv): string {
-  const names: Record<string, string> = { production: 'Production', preview: 'Preview', development: 'Development' };
-  const targets = [...e.target.map((t) => names[t] ?? t), ...(e.customEnvironmentIds && e.customEnvironmentIds.length > 0 ? ['カスタム環境'] : [])];
+  const targets = [...e.target.map(targetName), ...(e.customEnvironmentIds && e.customEnvironmentIds.length > 0 ? ['カスタム環境'] : [])];
   return `入れる先は ${targets.length > 0 ? targets.join('・') : '(なし)'}、ブランチの指定は${e.gitBranch ? 'あり' : 'なし'}、種類は ${describeKind(e)}`;
 }
 
@@ -383,11 +388,6 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
       if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
       sent.push(w.key);
     }
-  } catch (e) {
-    if (e instanceof Stop) throw e;
-    // ファイルの操作以外の想定外（返事の形が想定と違って読めない、など）。ここで Stop にするのは、
-    // 想定外でも、書き込みが途中までだったことを、読み戻しと前後の比べの後で知らせるため
-    return die(`書き込みの途中で、想定外のエラーが起きました${kindOf((e as { name?: unknown } | null)?.name)}。`);
   } finally {
     if (dir) {
       // Windows では、vercel が終わった直後の 1 秒ほど、フォルダを消せない（作業のフォルダにしたため。
@@ -503,7 +503,7 @@ function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string
   // 次の実行は、途中まで書いた後の状態を「前」として取り直すので、前からあった変数が変わったかは、ここと記録でしか確かめられないため。
   // 書き込みの中の想定外の例外も、同じ形で止める（書き込みが途中までだったことを、読み戻しと前後の比べの後で知らせるため）
   const sent: string[] = [];
-  const wrote = attempt(() => post(ctx, scope, p.id, items, sent));
+  const wrote = attempt(() => post(ctx, scope, p.id, items, sent), '書き込みの途中で、想定外のエラーが起きました');
   const postProblem = wrote.ok ? [] : [wrote.reason];
   const wroteText = wrote.ok ? `${p.label}に書き込みました` : `${p.label}に、途中まで書き込みました`;
   const restLine = rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : undefined;
@@ -570,12 +570,12 @@ function main(ctx: Ctx) {
   const gcloudLogin = 'gcloud auth login';
   const who = requireLogin(ctx, 'vercel', ['whoami'], 'Vercel CLI を入れてください（docs/SETUP.md の 9 章）。', 'vercel login');
   // Vercel のエラーに、利用者の名前が出ることがあるので伏せる。Claude Code 向けの案内の行（< で始まる）と空の行は、伏せる対象にしない
-  ctx.secrets.push(...who.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== '' && !l.startsWith('<')));
+  ctx.secrets.push(...meaningfulLines(who.stdout));
   const account = requireLogin(ctx, 'gcloud', ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)'], 'Google Cloud CLI を入れてください。', gcloudLogin);
   // ログインしていなくても、一覧が空のまま成功で返ることがある
   if (!account.stdout.trim()) die(`gcloud にログインしていません。'${gcloudLogin}' を実行してください。`);
   // gcloud の権限のエラーには、アカウントのメールが出ることがあるので伏せる
-  ctx.secrets.push(...account.stdout.split("\n").map((l) => l.trim()).filter(Boolean));
+  ctx.secrets.push(...meaningfulLines(account.stdout));
 
   // 番号は手で写すと間違えるので、GCP から取る
   const projectNumber = gcloudValue(

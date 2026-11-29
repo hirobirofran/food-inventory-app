@@ -10,6 +10,7 @@ import {
   envEditPath,
   envValuePath,
   isOwnConfigShape,
+  meaningfulLines,
   needsValue,
   parseArgs,
   parseJson,
@@ -473,6 +474,12 @@ describe('redact', () => {
     const secrets = ['a', 'abc'];
     redact('abc', secrets);
     expect(secrets).toEqual(['a', 'abc']);
+  });
+});
+
+describe('meaningfulLines', () => {
+  it('前後の空白と空の行と、< で始まる行を除く', () => {
+    expect(meaningfulLines('<hint />\r\n  fake-a  \n\nfake-b\n')).toEqual(['fake-a', 'fake-b']);
   });
 });
 

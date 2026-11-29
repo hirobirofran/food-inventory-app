@@ -265,13 +265,13 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
 // そのため、区切りや問い合わせの記号を含まない形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ。
 // 変数の行の ID は、パスを組み立てる所（envRowPath）で確かめる。パスに入らない ID（今回入れる変数以外の変数）の形で止めないためと、
 // パスを組み立てる所を足したときに、確かめが離れた所に残って付いてこない、ということを防ぐため
-const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
+export const VERCEL_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
 
 // 変数 1 行を指す API のパス。値を復号して読む API は v1、書き換える API は v9 で、版が違う
 // （読む: https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id。
 // 書き換える: https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH /v9/projects/{idOrName}/env/{id}）
 function envRowPath(version: 'v1' | 'v9', project: string, id: string): Check<{ path: string }> {
-  if (!ENV_ID_SHAPE.test(id)) {
+  if (!VERCEL_ID_SHAPE.test(id)) {
     return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
   }
   return { ok: true, path: `/${version}/projects/${project}/env/${id}` };
@@ -398,13 +398,18 @@ export function redact(text: string, secrets: readonly string[]): string {
   return [...secrets].sort((a, b) => b.length - a.length).reduce((t, s) => (s ? t.split(s).join('***') : t), text);
 }
 
-// 外のコマンドの標準エラーから、理由が書かれた 1 行を選ぶ。
+// 外のコマンドの出力を、意味のある行に分ける。
 // Claude Code の中で動かすと、Vercel CLI はエラーの前に < で始まる行（Claude Code 向けの案内）を出すため、それを除く
-export function pickErrorLine(stderr: string): string {
-  const lines = stderr
+export function meaningfulLines(text: string): string[] {
+  return text
     .replace(/\r/g, '')
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l !== '' && !l.startsWith('<'));
+}
+
+// 外のコマンドの標準エラーから、理由が書かれた 1 行を選ぶ
+export function pickErrorLine(stderr: string): string {
+  const lines = meaningfulLines(stderr);
   return lines.find((l) => /^error/i.test(l)) ?? lines[0] ?? '';
 }

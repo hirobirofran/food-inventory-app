@@ -18,15 +18,19 @@ export type Decision =
   | { key: string; action: 'keep' }
   | { key: string; action: 'conflict'; reason: string };
 
+// このスクリプトが入れる形（encrypted の Config）か。判断と、復号して値を読むかの両方がこれを使う。
+// 別々に書くと、片方だけ直して、判断では弾く物を復号しに行く（または逆）ずれが起きるため。
+// 文書は Config を「type が encrypted か plain で、visibility が config」とする
+// （https://vercel.com/docs/environment-variables/sensitive-environment-variables）。
+// このスクリプトが入れるのは encrypted の Config だけなので、plain の Config も、入れる形と違う物として扱う。
+// visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く
+export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): boolean {
+  return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
+}
+
 // 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
 function conflictReason(want: WantedEnv, have: ExistingEnv): string | undefined {
-  // 文書は Config を「type が encrypted か plain で、visibility が config」とする
-  // （https://vercel.com/docs/environment-variables/sensitive-environment-variables）。
-  // このスクリプトが入れるのは encrypted の Config だけなので、plain の Config も、入れる形と違う物として止める。
-  // visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く
-  if (have.type !== 'encrypted' || (have.visibility !== undefined && have.visibility !== 'config')) {
-    return '種類が Config ではありません';
-  }
+  if (!isOwnConfigShape(have)) return '種類が Config ではありません';
   if (have.gitBranch) return 'ブランチの指定があります';
   if (have.customEnvironmentIds && have.customEnvironmentIds.length > 0) return 'カスタム環境が指定されています';
   const a = [...have.target].sort().join(',');
@@ -57,14 +61,14 @@ export function diffUntouched(
   ownKeys: readonly string[],
 ): string[] {
   // type だけでは Config と Secret を見分けきれない（visibility が本体）ので、visibility も比べる。
-  // ブランチとカスタム環境も、入れる先の一部なので比べる
+  // ブランチとカスタム環境も、入れる先の一部なので比べる。
+  // id は Map の鍵で、同じ id どうしだけを比べるので、中身には入れない
   const snapshot = (list: readonly ExistingEnv[]) =>
     new Map(
       list
         .filter((e) => !ownKeys.includes(e.key))
         .map((e) => {
           const snap = JSON.stringify([
-            e.id,
             e.key,
             [...e.target].sort(),
             e.type,
@@ -110,7 +114,7 @@ export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | 
     return { ok: false, reason: 'この権限では読めない Production の変数があります。確かめきれないので止めます。' };
   }
   // 次のページがあると、そこにある変数を見落とし、前後の比べが一部だけになる
-  if (b.pagination?.next !== undefined && b.pagination?.next !== null) {
+  if (b.pagination?.next != null) {
     return { ok: false, reason: 'Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。' };
   }
   const envs = (b.envs as Record<string, unknown>[]).map(

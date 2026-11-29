@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createFailures,
   diffUntouched,
+  isOwnConfigShape,
   parseArgs,
   pickErrorLine,
   planEnvs,
@@ -91,6 +92,25 @@ describe('planEnvs', () => {
   it('関係の無い名前は、判断に影響しない', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'UNRELATED', type: 'sensitive', value: undefined })]);
     expect(plan[0].action).toBe('create');
+  });
+});
+
+// 復号して値を読むかもこれで決まるので、判断（planEnvs）と別に確かめる
+describe('isOwnConfigShape', () => {
+  it.each([
+    ['encrypted の Config', { type: 'encrypted', visibility: 'config' }],
+    ['visibility の項目が無い encrypted', { type: 'encrypted', visibility: undefined }],
+  ])('%s は、入れる形にする', (_name, e) => {
+    expect(isOwnConfigShape(e)).toBe(true);
+  });
+
+  it.each([
+    ['Secret（sensitive）', { type: 'sensitive', visibility: 'secret' }],
+    ['Secret（visibility だけ secret）', { type: 'encrypted', visibility: 'secret' }],
+    ['plain の Config', { type: 'plain', visibility: 'config' }],
+    ['plain', { type: 'plain', visibility: undefined }],
+  ])('%s は、入れる形にしない', (_name, e) => {
+    expect(isOwnConfigShape(e)).toBe(false);
   });
 });
 

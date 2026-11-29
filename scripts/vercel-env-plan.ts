@@ -29,13 +29,20 @@ export type ExistingEnv = {
   value?: string;
 };
 
-// replace は、同じ名前の変数が、入れる形と違う中身で入っている物。ids は、消す相手の変数の ID。
-// 消す相手を判断の結果に持たせるのは、消してよい物（同じ名前の変数だけ）をここで決め、
-// 書き込む側が、別の物を消す道筋を持たないようにするため
+// action の意味:
+// - create: 同じ名前の変数が無い。作る
+// - keep: 決めたとおりに入っている。何もしない
+// - update: 同じ名前の変数が 1 件だけで、書き換えてよい形（rowProblem が無い）に入っているが、値か入れる先が違う。id は、書き換える行の ID
+// - stop: 書き換えてよいと言い切れない（2 件以上、入れる先が外にもある、ブランチの指定がある、種類が Config でない、値を読めない、など）。
+//   どのプロジェクトにも何も書かずに止まる。ids は、人が確かめる行の ID（値は持たない）
+// 書き換える相手を判断の結果に持たせるのは、書き換えてよい物（同じ名前の変数 1 件だけ）をここで決め、
+// 書き込む側が、別の物を書き換える道筋を持たないようにするため。
+// stop が消さずに止まるのは、消すと戻せない行（値を読めない Secret など）や、このスクリプトが入れない所の行まで巻き込むため
 export type Decision =
   | { key: string; action: 'create' }
   | { key: string; action: 'keep' }
-  | { key: string; action: 'replace'; reason: string; ids: string[] };
+  | { key: string; action: 'update'; reason: string; id: string }
+  | { key: string; action: 'stop'; reason: string; ids: string[] };
 
 // このスクリプトが入れる形（encrypted の Config）か。判断と、復号して値を読むかの両方がこれを使う。
 // 別々に書くと、片方だけ直して、判断では弾く物を復号しに行く（または逆）ずれが起きるため。
@@ -47,40 +54,54 @@ export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): b
   return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
 }
 
-// 入れ直す理由には、値を載せない。理由はそのまま画面に出るため
-function mismatchReason(want: WantedEnv, have: ExistingEnv): string | undefined {
+// 書き換えてよいと言い切れない理由（値を見る前に決まる物）。無ければ、この行は、値を読んで比べる対象になる。
+// 復号して値を読むか（needsValue）と、判断（planEnvs）が同じ決まりを使うよう、1 か所にしてある。
+// 別々に書くと、判断では止める行まで、値を読みに行ってしまうため。理由に値は載らない（そのまま画面に出るため）。
+// 入れる先が外にもある行を書き換えない理由は、書き換えると、スクリプトが入れない所（Development など）の変数まで変わるため。
+// 入れる先が空の行も、どこに入っているか分からないので止める
+function rowProblem(want: WantedEnv, have: ExistingEnv): string | undefined {
   if (!isOwnConfigShape(have)) {
     // plain の Config は、Vercel の画面では Config と表示される。「Config ではありません」と出すと、画面と食い違って見える
     return have.type === 'plain' ? '種類が、このスクリプトが入れる形（encrypted の Config）と違います' : '種類が Config ではありません';
   }
   if (have.gitBranch) return 'ブランチの指定があります';
   if (have.customEnvironmentIds && have.customEnvironmentIds.length > 0) return 'カスタム環境が指定されています';
-  const a = [...have.target].sort().join(',');
-  const b = [...want.target].sort().join(',');
-  if (a !== b) return '入れる先が決めた物と違います';
-  if (have.value === undefined) return '値を読めないため、同じか確かめられません';
-  if (have.value !== want.value) return '値が違います';
+  if (have.target.length === 0) return '入れる先を読めません';
+  if (have.target.some((t) => !want.target.includes(t))) return '入れる先に、このスクリプトが入れる所の外が含まれます';
   return undefined;
 }
 
-// 違う中身で入っている変数は、消して入れ直す（replace）。人が Vercel の画面で消さないと正せない作りにすると、
-// 入れる先を人の手を通さずに決める、というこのスクリプトの目的に合わないため。
-// 消す相手は、入れる変数と同じ名前の変数だけ（same は名前で絞った物）。ほかの名前の変数は、判断の結果に入らない。
+// 復号して値を読む行か。書き換えてよい形の、同じ名前が 1 件だけの行だけ。
+// それ以外は、判断が値を見ずに止める（planEnvs）ので、読まない。復号が失敗すると、
+// 本当の理由でなく復号の失敗で止まってしまううえ、今回の判断に要らない値まで読み出すことになるため
+export function needsValue(wanted: readonly WantedEnv[], existing: readonly ExistingEnv[], e: ExistingEnv): boolean {
+  const want = wanted.find((w) => w.key === e.key);
+  return want !== undefined && existing.filter((x) => x.key === e.key).length === 1 && rowProblem(want, e) === undefined;
+}
+
+// 同じ名前の変数が 1 件だけで、書き換えてよい形なら、決めたとおりかを比べる（値は復号して読めたときだけ比べられる）。
+// 合う 1 件を残して他を消す、のような、複数件の整理はしない。名前だけでは、どの 1 件が決めた物かを選べないため止める。
 // 書き込みを伴わない関数にしているのは、実行前に何をするかを確かめ、テストできるようにするため
 export function planEnvs(wanted: readonly WantedEnv[], existing: readonly ExistingEnv[]): Decision[] {
   return wanted.map((want): Decision => {
     const same = existing.filter((e) => e.key === want.key);
     if (same.length === 0) return { key: want.key, action: 'create' };
-    // 合う 1 件を残して他を消す、にはしない。名前だけでは、どの 1 件が決めた物かを選べず、
-    // 残した 1 件が、作る物と同じ入れ先で重なると、upsert を付けない作成が断られる（post のコメントを参照）ため、全部消して作り直す
-    if (same.length > 1) return { key: want.key, action: 'replace', reason: '同じ名前の変数が 2 件以上あります', ids: same.map((e) => e.id) };
-    const reason = mismatchReason(want, same[0]);
-    return reason ? { key: want.key, action: 'replace', reason, ids: [same[0].id] } : { key: want.key, action: 'keep' };
+    const stopWith = (reason: string): Decision => ({ key: want.key, action: 'stop', reason, ids: same.map((e) => e.id) });
+    if (same.length > 1) return stopWith('同じ名前の変数が 2 件以上あります');
+    const have = same[0];
+    const problem = rowProblem(want, have) ?? (have.value === undefined ? '値を読めないため、同じか確かめられません' : undefined);
+    if (problem) return stopWith(problem);
+    const valueDiffers = have.value !== want.value;
+    // 入れる先の並びは意味を持たない。rowProblem で、入れる所の中だけと分かっているので、足りない所があるかだけを見る
+    const targetDiffers = want.target.some((t) => !have.target.includes(t));
+    if (!valueDiffers && !targetDiffers) return { key: want.key, action: 'keep' };
+    const what = [valueDiffers ? '値' : '', targetDiffers ? '入れる先' : ''].filter(Boolean).join('と');
+    return { key: want.key, action: 'update', reason: `${what}が違います`, id: have.id };
   });
 }
 
 // 書き込みが、前からあった変数に触れていないことの確認用。
-// 上書きの指定を使わなくても、API の挙動が想定と違えば変わりうるので、結果で確かめる
+// 書き込む行は ID や名前で指しているが、API の挙動が想定と違えば、ほかの変数が変わりうるので、結果で確かめる
 export function diffUntouched(
   before: readonly ExistingEnv[],
   after: readonly ExistingEnv[],
@@ -237,30 +258,26 @@ export function parseArgs(args: readonly string[]): { ok: true; apply: boolean }
   return { ok: false };
 }
 
-// 変数の ID は、Vercel の返事から取った外の値で、値を復号して読む API のパスの 1 区切りに入る。
+// Vercel の ID（変数・プロジェクト・チーム）。Vercel の返事から取った外の値で、API のパスや引数の 1 区切りに入る。
 // / や ? を含むと、パスの区切りや問い合わせの部分が変わり、別の API を呼んでしまう。
 // 文書は ID を「string」とだけ書き、形を決めていない
 // （https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
 // そのため、区切りや問い合わせの記号を含まない形だけを通す（scripts/seed-guard.ts と同じ考え方）。通らない本物の ID があっても止まるだけ。
-// パスを組み立てる所で確かめるのは、パスに入らない ID（今回入れる変数以外の変数）の形で止めないためと、
+// 変数の行の ID は、パスを組み立てる所（envRowPath）で確かめる。パスに入らない ID（今回入れる変数以外の変数）の形で止めないためと、
 // パスを組み立てる所を足したときに、確かめが離れた所に残って付いてこない、ということを防ぐため
 const ENV_ID_SHAPE = /^[A-Za-z0-9_-]+$/;
-export function envValuePath(project: string, id: string): Check<{ path: string }> {
-  if (!ENV_ID_SHAPE.test(id)) {
-    return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
-  }
-  return { ok: true, path: `/v1/projects/${project}/env/${id}` };
-}
 
-// 変数を消す API のパス。ID の確かめは envValuePath と同じ理由（ID は Vercel の返事から取った外の値で、パスの 1 区切りに入る）。
-// 消す API は v9。値を復号して読む API（v1）とはバージョンが違う
-// （https://vercel.com/docs/rest-api/projects/remove-an-environment-variable の DELETE /v9/projects/{idOrName}/env/{id}）
-export function envDeletePath(project: string, id: string): Check<{ path: string }> {
+// 変数 1 行を指す API のパス。値を復号して読む API は v1、書き換える API は v9 で、版が違う
+// （読む: https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id。
+// 書き換える: https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH /v9/projects/{idOrName}/env/{id}）
+function envRowPath(version: 'v1' | 'v9', project: string, id: string): Check<{ path: string }> {
   if (!ENV_ID_SHAPE.test(id)) {
     return stop('Vercel の変数に、想定と違う形の ID があります。確かめきれないので止めます。');
   }
-  return { ok: true, path: `/v9/projects/${project}/env/${id}` };
+  return { ok: true, path: `/${version}/projects/${project}/env/${id}` };
 }
+export const envValuePath = (project: string, id: string) => envRowPath('v1', project, id);
+export const envEditPath = (project: string, id: string) => envRowPath('v9', project, id);
 
 // 変数の行の形を、入口で確かめて、判断に使う形にそろえる。一覧の返事と、手元の記録（下の parseRecord）の両方が通る。
 // 外から来た値を型の断言（as）だけで通すと、想定外の型（行が null、target が数値、など）が後段の判断や前後の比べまで入り、
@@ -291,7 +308,7 @@ export function parseEnvRows(rows: readonly unknown[], source: 'list' | 'record'
       key: e.key,
       type: e.type,
       // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
-      // 分けると、値を読める Config が、何度動かしても入れ直しの判断のままになる（消して作っても、次の実行でまた消すことになる）ため
+      // 分けると、値を読める Config が、何度動かしても書き換えの判断のままになる（書き換えても、次の実行でまた書き換えることになる）ため
       visibility: e.visibility ?? undefined,
       // 文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
       target: isStr(e.target) ? [e.target] : (e.target ?? []),
@@ -363,6 +380,15 @@ export function createFailures(body: unknown): string[] {
     const code = f.error?.code;
     return `${typeof key === 'string' ? key : '（名前が返っていません）'}${typeof code === 'string' ? `（${code}）` : ''}`;
   });
+}
+
+// 書き換える API の 200 の返事は、変数 1 件のオブジェクトで、null もありうる（文書の schema に nullable とある。
+// https://vercel.com/docs/rest-api/projects/edit-an-environment-variable）。
+// 成功の返事の形が文書で決まりきっていないので、成功の形は決めつけず、失敗と分かる形（error の項目）だけを失敗にする。
+// 書けたかどうかは、書き込みの後の読み戻しで確かめる（それが通らなければ、デモの時点で止まり、本番には書かない）
+export function editFailures(body: unknown): string[] {
+  if (typeof body === 'object' && body !== null && !Array.isArray(body) && (body as { error?: unknown }).error !== undefined) return ['（返事がエラーでした）'];
+  return [];
 }
 
 // 識別子は、プロジェクト名やチームの slug のように画面に残したくない物なので、外のコマンドのエラーに混ざっても伏せる。

@@ -66,7 +66,8 @@ const VALUES: Record<string, string> = {
 };
 
 type Stored = { id: string; key: string; value: string; type: string; visibility: string; target: string[]; updatedAt: number };
-type Call = { cmd: string; args: string[]; body?: Record<string, unknown>; recordExisted?: boolean; deletedId?: string };
+// body があるのは書き込み（作る POST か、書き換える PATCH）。key は、書き込んだ変数の名前（PATCH は、状態から引く）
+type Call = { cmd: string; args: string[]; body?: Record<string, unknown>; method?: string; key?: string; recordExisted?: boolean };
 // unexpected は、返事の形が想定と違い（failed の中身が null）、ファイル操作でも Stop でもない例外が出る場合
 // not-json は、コマンドは成功したが、返事が JSON でない場合。null-reply は、返事が JSON の null の場合
 type PostFailure = 'exit' | 'error-body' | 'failed-list' | 'unexpected' | 'not-json' | 'null-reply';
@@ -77,7 +78,7 @@ const nameOf = (id: string) => id.replace(/^prj_/, '');
 type Options = {
   // プロジェクト名 → 入っている変数。省くと、前からある無関係な変数だけ
   projects?: Record<string, Stored[]>;
-  // N 件目（0 始まり、全プロジェクト通しの書き込みの番号）の書き込みを失敗させる
+  // N 件目（0 始まり、全プロジェクト通しの書き込みの番号。作る POST も書き換える PATCH も数える）の書き込みを失敗させる
   failPostAt?: { index: number; mode: PostFailure };
   // 書き込みのたびに、前からあった変数を変える（API の挙動が想定と違う場合）
   touchOtherOnPost?: boolean;
@@ -87,10 +88,8 @@ type Options = {
   decryptReply?: string;
   // 書き込みで入る変数の visibility。省くと、送ったとおり。secret を指定すると、読み戻した種類が違う
   storedVisibility?: string;
-  // 書き込みの返事は成功だが、読み戻すと入っていない変数の名前
+  // 書き込み（作る POST も書き換える PATCH も）の返事は成功だが、読み戻すと、作られていない・書き換わっていない変数の名前
   dropStored?: string[];
-  // N 件目（0 始まり、全プロジェクト通しの削除の番号）の削除の呼び出しを失敗させる（消えない）
-  failDeleteAt?: number;
   // vercel whoami の失敗の標準エラー。指定すると、ログインの確認が失敗する
   whoamiFails?: string;
   // true にすると、--version も失敗する（コマンドが入っていない）
@@ -147,8 +146,8 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
   if (!options.recordDir) recordDirs.push(recordDir);
   const initial = options.projects ?? { [IDS.VERCEL_DEMO_PROJECT]: [other(1)], [IDS.VERCEL_PROD_PROJECT]: [other(1)] };
   for (const [name, list] of Object.entries(initial)) state[name] = list.map((e) => ({ ...e, target: [...e.target] }));
+  // 書き込み（POST と PATCH）の通し番号
   let posts = 0;
-  let deletes = 0;
   const ok = (stdout = ''): Run => ({ ok: true, stdout, stderr: '' });
   const ng = (stderr = 'Error: fake failure'): Run => ({ ok: false, stdout: '', stderr });
 
@@ -171,18 +170,26 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
       // 変数の読み書きは、プロジェクトの ID と、チームの ID だけで指す。名前や slug で来たら、作り物が知らない呼び出しにする
       const m = /^\/v10\/projects\/(prj_[^/]+)\/env$/.exec(path);
       const post = args.includes('-X');
-      // 書き込みの形は、「POST で /v10/.../env」と「DELETE で /v9/.../env/<id>」の 2 つだけ。
-      // それ以外の -X 付きの呼び出し（PATCH や、復号の読み取りへの DELETE など）が、成功で返って見過ごされないよう、作り物が知らない呼び出しにする
+      // 書き込みの形は、「POST で /v10/.../env」と「PATCH で /v9/.../env/<id>」の 2 つだけ。
+      // それ以外の -X 付きの呼び出し（DELETE や、復号の読み取りへの書き込みなど）が、成功で返って見過ごされないよう、作り物が知らない呼び出しにする。
+      // 消す呼び出しは、このスクリプトに無いので、DELETE は受け付けない
+      const edit = /^\/v9\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
       if (post) {
         const method = args[args.indexOf('-X') + 1];
-        const shaped = (method === 'POST' && /^\/v10\/projects\/prj_[^/]+\/env$/.test(path)) || (method === 'DELETE' && /^\/v9\/projects\/prj_[^/]+\/env\/[^/]+$/.test(path));
-        if (!shaped) throw new Error('作り物が知らない呼び出し: 書き込みは、変数を作る POST と、変数を消す DELETE の 2 つだけ');
+        const shaped = (method === 'POST' && m !== null) || (method === 'PATCH' && edit !== null);
+        if (!shaped) throw new Error('作り物が知らない呼び出し: 書き込みは、変数を作る POST と、変数を書き換える PATCH の 2 つだけ');
+        if (args.includes('--dangerously-skip-permissions')) throw new Error('作り物が知らない呼び出し: 確認の質問を飛ばす指定は、消すときだけの物');
       }
-      if ((m || /^\/v1\/projects\/prj_/.test(path)) && scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 変数の読み書きは、チームの ID で指す');
-      if (m && post) {
+      if ((m || edit || /^\/v1\/projects\/prj_/.test(path)) && scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 変数の読み書きは、チームの ID で指す');
+      if (post) {
+        const target = (m ?? edit) as RegExpExecArray;
         // 本文は、呼び出しの時点で、作業のフォルダから読む（呼び出しの後には消える）
         const body = JSON.parse(readFileSync(join(opts.cwd as string, args[args.indexOf('--input') + 1]), 'utf8'));
         call.body = body;
+        call.method = args[args.indexOf('-X') + 1];
+        const list = state[nameOf(target[1])];
+        const row = edit ? list.find((e) => e.id === edit[2]) : undefined;
+        call.key = edit ? row?.key : (body.key as string);
         const index = posts++;
         const result = ((): Run => {
           if (options.failPostAt?.index === index) {
@@ -191,9 +198,19 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
             if (options.failPostAt.mode === 'unexpected') return ok(JSON.stringify({ failed: [null] }));
             if (options.failPostAt.mode === 'not-json') return ok('<html>fake gateway page</html>');
             if (options.failPostAt.mode === 'null-reply') return ok('null');
-            return ok(JSON.stringify({ failed: [{ error: { key: body.key, code: 'fake_code', value: 'x' } }] }));
+            return ok(JSON.stringify({ failed: [{ error: { key: call.key, code: 'fake_code', value: 'x' } }] }));
           }
-          const list = state[nameOf(m[1])];
+          if (edit) {
+            // 書き換える。作り物の PATCH は、文書の本文の項目（value・target）を、行に反映する。行が無ければ、本物と同じく 404 にする
+            if (!row) return ng('Error: fake 404 (variable not found)');
+            if (!options.dropStored?.includes(row.key)) {
+              if (typeof body.value === 'string') row.value = body.value;
+              if (Array.isArray(body.target)) row.target = body.target as string[];
+              row.updatedAt = 3;
+            }
+            if (options.touchOtherOnPost) list[0].updatedAt += 1;
+            return ok(JSON.stringify({ id: row.id, key: row.key, type: row.type }));
+          }
           if (options.dropStored?.includes(body.key as string)) return ok(JSON.stringify({ created: {}, failed: [] }));
           const visibility = options.storedVisibility ?? (body.visibility as string);
           list.push({ id: `id-new-${index}`, key: body.key as string, value: body.value as string, type: body.type as string, visibility, target: body.target as string[], updatedAt: 3 });
@@ -201,7 +218,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
           return ok(JSON.stringify({ created: {}, failed: [] }));
         })();
         // 本文を送る時点で、書き込む前の記録が既にあるかを残す
-        call.recordExisted = existsSync(join(recordDir, `${nameOf(m[1]) === IDS.VERCEL_PROD_PROJECT ? 'prod' : 'demo'}.json`));
+        call.recordExisted = existsSync(join(recordDir, `${nameOf(target[1]) === IDS.VERCEL_PROD_PROJECT ? 'prod' : 'demo'}.json`));
         options.afterPost?.(state, index);
         return result;
       }
@@ -210,17 +227,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
         if (posts > 0 && options.failReadAfterWrite === 'list') return ng('Error: fake read failure');
         return ok(JSON.stringify({ envs: state[nameOf(m[1])].map((e) => ({ ...e, value: 'ciphertext' })) }));
       }
-      // 変数を消す。確認の質問を飛ばす指定が付いていなければ、作り物が知らない呼び出しにする（本物は質問で止まる）
-      const del = /^\/v9\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
-      if (del && post) {
-        if (scope !== IDS.VERCEL_TEAM_ID) throw new Error('作り物が知らない呼び出し: 消すときは、チームの ID で指す');
-        if (!args.includes('--dangerously-skip-permissions')) throw new Error('作り物が知らない呼び出し: 消すときは、確認の質問を飛ばす指定が要る');
-        call.deletedId = del[2];
-        if (options.failDeleteAt === deletes++) return ng('Error: fake delete failure');
-        state[nameOf(del[1])] = state[nameOf(del[1])].filter((e) => e.id !== del[2]);
-        return ok(JSON.stringify({}));
-      }
-      const d = /^\/v1\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
+      const d =/^\/v1\/projects\/(prj_[^/]+)\/env\/([^/]+)$/.exec(path);
       if (d) {
         if (posts > 0 && options.throwReadAfterWrite === 'decrypt') throw new TypeError('fake unexpected');
         if (posts > 0 && options.failReadAfterWrite === 'decrypt') return ng('Error: fake decrypt failure');
@@ -244,12 +251,14 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
   };
 
   const exitCode = execute({ recordDir, run, env: { ...IDS, ...envOver }, argv, log: (l) => out.push(l), error: (l) => err.push(l) });
+  // posted は、書き込み全部（作る POST と、書き換える PATCH）。「書き込みが 0 回」を確かめるテストが、どちらも数えるように、まとめてある
   const posted = calls.filter((c) => c.body);
-  const deleted = calls.filter((c) => c.deletedId !== undefined);
-  // どのテストでも、-X 付きの呼び出し（書き込み）の数が、作った数と消した数の和と一致する。
+  const created = posted.filter((c) => c.method === 'POST');
+  const patched = posted.filter((c) => c.method === 'PATCH');
+  // どのテストでも、-X 付きの呼び出し（書き込み）の数が、作った数と書き換えた数の和と一致する。
   // 作り物が数えない書き込みが紛れても、テストが通り続けないようにするため
-  expect(calls.filter((c) => c.args.includes('-X'))).toHaveLength(posted.length + deleted.length);
-  return { exitCode, calls, posted, deleted, out, err, state, recordDir };
+  expect(calls.filter((c) => c.args.includes('-X'))).toHaveLength(created.length + patched.length);
+  return { exitCode, calls, posted, created, patched, out, err, state, recordDir };
 }
 
 const projectOf = (c: Call) => nameOf(c.args[1].split('/')[3]);
@@ -257,8 +266,8 @@ const postsTo = (r: { posted: Call[] }, name: string) => r.posted.filter((c) => 
 // 呼び出しを、順番が読める短い文字列にする。変数 1 件ごとの値の復号は、順番の確かめに要らないので除く
 const sequence = (calls: Call[]) =>
   calls
-    .filter((c) => c.cmd === 'vercel' && c.args[0] === 'api' && c.args[1].startsWith('/v10/'))
-    .map((c) => (c.body ? `POST ${projectOf(c)} ${c.body.key}` : `GET list ${projectOf(c)}`));
+    .filter((c) => c.cmd === 'vercel' && c.args[0] === 'api' && (c.args[1].startsWith('/v10/') || c.args[1].startsWith('/v9/projects/prj_')))
+    .map((c) => (c.body ? `${c.method} ${projectOf(c)} ${c.key}` : `GET list ${projectOf(c)}`));
 
 const demo = IDS.VERCEL_DEMO_PROJECT;
 const prod = IDS.VERCEL_PROD_PROJECT;
@@ -310,175 +319,212 @@ describe('流れ: 成功', () => {
   });
 });
 
-describe('流れ: 違う中身で入っている変数を、消して入れ直す', () => {
+describe('流れ: 違う中身で入っている変数を、その行だけ書き換える', () => {
   // デモの 2 つ目だけ、値が違う
   const wrongValue = (): Stored[] => withOwn(['production', 'preview']).map((e) => (e.key === KEYS[1] ? { ...e, value: 'different' } : e));
   const wrongId = withOwn(['production', 'preview']).find((e) => e.key === KEYS[1])?.id as string;
-  const sequenceWithDelete = (calls: Call[]) =>
-    calls
-      .filter((c) => c.cmd === 'vercel' && c.args[0] === 'api' && (c.args[1].startsWith('/v10/') || c.args[1].startsWith('/v9/projects/prj_')))
-      .map((c) => (c.deletedId !== undefined ? `DELETE ${projectOf(c)} ${c.deletedId}` : c.body ? `POST ${projectOf(c)} ${c.body.key}` : `GET list ${projectOf(c)}`));
-  const touchesProd = (r: { calls: Call[] }) => r.calls.filter((c) => (c.body || c.deletedId !== undefined) && projectOf(c) === prod);
+  const touchesProd = (r: { posted: Call[] }) => r.posted.filter((c) => projectOf(c) === prod);
+  // -X 付きの呼び出し（書き込み）の数。書き込みが 0 回であることは、この数で確かめる（POST も PATCH も数える）
+  const writeCalls = (r: { calls: Call[] }) => r.calls.filter((c) => c.args.includes('-X'));
 
-  it('デモの 1 つが違う値: --apply で、その変数だけを消して作り直し、読み戻して成功で終わる。ほかの変数には触れない', () => {
+  it('デモの 1 つが違う値: --apply で、その行だけを ID で指して書き換え、読み戻して成功で終わる。ほかの変数には触れない', () => {
     const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) } }, ['--apply']);
     expect(r.exitCode).toBe(0);
     expect(r.err).toEqual([]);
-    // 消す呼び出しの相手は、その変数の ID だけ。消した後に、同じ変数を作る
-    expect(r.deleted.map((c) => c.deletedId)).toEqual([wrongId]);
-    expect(r.deleted.every((c) => c.args.includes('-X') && c.args.includes('DELETE') && projectOf(c) === demo)).toBe(true);
-    expect(sequenceWithDelete(r.calls)).toEqual([
-      `GET list ${demo}`,
-      `GET list ${prod}`,
-      `DELETE ${demo} ${wrongId}`,
-      `POST ${demo} ${KEYS[1]}`,
-      `GET list ${demo}`,
-      `GET list ${prod}`,
-    ]);
-    expect(r.posted.map((c) => c.body)).toEqual([{ key: KEYS[1], value: VALUES[KEYS[1]], type: 'encrypted', visibility: 'config', target: ['production', 'preview'] }]);
-    // 本番には、書き込みも削除も無い。前からあった無関係な変数は、そのまま残る
+    expect(sequence(r.calls)).toEqual([`GET list ${demo}`, `GET list ${prod}`, `PATCH ${demo} ${KEYS[1]}`, `GET list ${demo}`, `GET list ${prod}`]);
+    // 書き換えの呼び出しは、チームとプロジェクトを ID で指し、行を ID で指す。作る呼び出しは無い
+    expect(r.patched.map((c) => c.args)).toEqual([['api', `/v9/projects/${idOf(demo)}/env/${wrongId}`, '--scope', IDS.VERCEL_TEAM_ID, '-X', 'PATCH', '--input', 'body.json']]);
+    expect(r.created).toHaveLength(0);
+    // 本文は、値と入れる先だけ（名前と種類は変えない）
+    expect(r.patched.map((c) => c.body)).toEqual([{ value: VALUES[KEYS[1]], target: ['production', 'preview'] }]);
+    // 本番には書き込みが無い。前からあった無関係な変数は、そのまま残る
     expect(touchesProd(r)).toHaveLength(0);
     expect(r.state[prod]).toEqual(withOwn(['production']));
     expect(r.state[demo].some((e) => e.id === other(1).id)).toBe(true);
-    expect(r.state[demo].find((e) => e.key === KEYS[1])?.value).toBe(VALUES[KEYS[1]]);
+    // 行は消えずに、同じ ID のまま、値だけが決めたとおりになる
+    expect(r.state[demo].filter((e) => e.key === KEYS[1])).toHaveLength(1);
+    expect(r.state[demo].find((e) => e.id === wrongId)?.value).toBe(VALUES[KEYS[1]]);
     const text = r.out.join('\n');
-    expect(text).toContain('消して入れ直す');
+    expect(text).toContain('この行を書き換える');
     expect(text).toContain('値が違います');
     expect(text).not.toContain('different');
   });
 
-  it('引数なし: 何を入れ直すかを表示するだけで、消す・作る呼び出しは 0 回', () => {
+  it('入れる先が足りない（入れる所の中だけ）: その行の入れる先を書き換える', () => {
+    const rows = withOwn(['production', 'preview']).map((e) => (e.key === KEYS[0] ? { ...e, target: ['production'] } : e));
+    const r = harness({ projects: { [demo]: rows, [prod]: withOwn(['production']) } }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(r.patched.map((c) => c.body)).toEqual([{ value: VALUES[KEYS[0]], target: ['production', 'preview'] }]);
+    expect(r.created).toHaveLength(0);
+    expect(r.state[demo].find((e) => e.key === KEYS[0])?.target).toEqual(['production', 'preview']);
+    expect(r.out.join('\n')).toContain('入れる先が違います');
+  });
+
+  it('書き換えと作成が混ざる: 変数の並びのとおりに、1 件ずつ送る', () => {
+    const rows = [other(1), { ...own(KEYS[0], ['production', 'preview']), value: 'different' }];
+    const r = harness({ projects: { [demo]: rows, [prod]: withOwn(['production']) } }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(sequence(r.calls).filter((l) => !l.startsWith('GET'))).toEqual([`PATCH ${demo} ${KEYS[0]}`, `POST ${demo} ${KEYS[1]}`, `POST ${demo} ${KEYS[2]}`]);
+    expect(r.state[demo].map((e) => e.key).sort()).toEqual([other(1).key, ...KEYS].sort());
+  });
+
+  it('引数なし: 何を書き換えるかを表示するだけで、書き込みは 0 回', () => {
     const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) } });
     expect(r.exitCode).toBe(0);
-    expect(r.deleted).toHaveLength(0);
-    expect(r.posted).toHaveLength(0);
+    expect(writeCalls(r)).toHaveLength(0);
     const line = r.out.find((l) => l.startsWith(KEYS[1] + '（デモ')) ?? '';
-    expect(line).toContain('--apply を付けて動かすと、消して入れ直す');
+    expect(line).toContain('--apply を付けて動かすと、この行を書き換える');
     expect(line).toContain('値が違います');
     expect(r.out.join('\n')).not.toContain('different');
   });
 
-  it('同じ名前が 2 件ある: 2 件とも消して、1 件を作る', () => {
-    const base = withOwn(['production', 'preview']).filter((e) => e.key !== KEYS[0]);
-    const dup = [
-      ...base,
-      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-1' },
-      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-2' },
-    ];
-    const r = harness({ projects: { [demo]: dup, [prod]: withOwn(['production']) } }, ['--apply']);
-    expect(r.exitCode).toBe(0);
-    expect(r.deleted.map((c) => c.deletedId)).toEqual(['id-dup-1', 'id-dup-2']);
-    expect(r.posted.map((c) => c.body?.key)).toEqual([KEYS[0]]);
-    expect(r.state[demo].filter((e) => e.key === KEYS[0])).toHaveLength(1);
-  });
-
-  it('同じ名前が 2 件ある: 2 件目の削除で止まったら、1 件目を消し終えたことを、止まったときの表示に出す', () => {
-    const base = withOwn(['production', 'preview']).filter((e) => e.key !== KEYS[0]);
-    const dup = [
-      ...base,
-      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-1' },
-      { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-2' },
-    ];
-    const r = harness({ projects: { [demo]: dup, [prod]: withOwn(['production']) }, failDeleteAt: 1 }, ['--apply']);
-    expect(r.exitCode).toBe(1);
-    expect(r.deleted.map((c) => c.deletedId)).toEqual(['id-dup-1', 'id-dup-2']);
-    expect(r.posted).toHaveLength(0);
-    expect(r.state[demo].filter((e) => e.key === KEYS[0]).map((e) => e.id)).toEqual(['id-dup-2']);
-    const text = r.out.join('\n');
-    expect(text).toContain('同じ名前の変数のうち、消し終えた物があります');
-    expect(text).not.toContain(`${KEYS[0]}（デモの Production・Preview（全ブランチ））: 決めたとおりに入っている（この実行で書いた物を含む）`);
-  });
-
-  it('引数なし: 入れ直す行ごとに、いまの入れる先・ブランチの指定・種類を出す。値と ID は出さない', () => {
-    const rows = withOwn(['production', 'preview']).map((e): Stored => {
-      if (e.key === KEYS[0]) return { ...e, target: ['development'], visibility: 'secret', type: 'sensitive' };
-      if (e.key === KEYS[1]) return { ...e, gitBranch: 'some-branch', value: 'different' } as Stored;
-      return e;
+  // どれも、同じ名前の行 1 件を、書き換えられない形にした物。デモが止まる原因で、本番は作る物があっても、何も書かずに止まる
+  const stopCases: [string, (e: Stored) => Stored, string][] = [
+    ['入れる先が Development だけ', (e) => ({ ...e, target: ['development'] }), '入れる先は Development、ブランチの指定はなし、種類は Config'],
+    ['入れる先が、入れる所の外にもある', (e) => ({ ...e, target: ['production', 'preview', 'development'] }), '入れる先は Production・Preview・Development、ブランチの指定はなし、種類は Config'],
+    ['ブランチの指定がある', (e) => ({ ...e, gitBranch: 'some-branch' }) as Stored, '入れる先は Production・Preview、ブランチの指定はあり、種類は Config'],
+    ['カスタム環境がある', (e) => ({ ...e, customEnvironmentIds: ['env-x'] }) as Stored, '入れる先は Production・Preview・カスタム環境、ブランチの指定はなし、種類は Config'],
+    ['Secret', (e) => ({ ...e, type: 'sensitive', visibility: 'secret' }), '入れる先は Production・Preview、ブランチの指定はなし、種類は Secret'],
+    ['plain', (e) => ({ ...e, type: 'plain' }), '種類は Config'],
+  ];
+  for (const [label, change, shown] of stopCases) {
+    it(`${label}: --apply でも、本番に作る物があっても、どこにも書かずに止まる。その行の入れる先・ブランチの指定・種類を出す（値・ID・ブランチ名は出さない）`, () => {
+      const rows = withOwn(['production', 'preview']).map((e) => (e.key === KEYS[0] ? change({ ...e, value: 'different' }) : e));
+      const r = harness({ projects: { [demo]: rows, [prod]: [other(1)] } }, ['--apply']);
+      expect(r.exitCode).toBe(1);
+      expect(writeCalls(r)).toHaveLength(0);
+      expect(r.posted).toHaveLength(0);
+      expect(r.state[prod]).toEqual([other(1)]);
+      // 判断が値を見ずに止める行は、値を復号しに行かない（復号が断られても、本当の止まる理由が隠れないため）
+      const stoppedRowId = rows.find((e) => e.key === KEYS[0])?.id as string;
+      expect(r.calls.some((c) => c.args[1]?.startsWith('/v1/') && c.args[1].endsWith(`/${stoppedRowId}`))).toBe(false);
+      // 書く前の記録も作らない（書き込みに進んでいない）
+      expect(readdirSync(r.recordDir)).toEqual([]);
+      expect(r.out.filter((l) => l.startsWith('  行 1: ') && l.includes(shown))).toHaveLength(1);
+      const text = [...r.out, ...r.err].join('\n');
+      expect(text).toContain('どのプロジェクトにも何も書かずに止めました');
+      for (const secret of ['some-branch', 'different', 'env-x', 'id-', VALUES[KEYS[0]]]) expect(text).not.toContain(secret);
     });
+  }
+
+  it('同じ名前が 2 件ある: 2 件とも決めたとおりの中身でも、どこにも書かずに止まる。2 件とも、行ごとに出す', () => {
+    const base = withOwn(['production', 'preview']).filter((e) => e.key !== KEYS[0]);
+    const dup = [...base, { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-1' }, { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-2' }];
+    const r = harness({ projects: { [demo]: dup, [prod]: [other(1)] } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(writeCalls(r)).toHaveLength(0);
+    const text = r.out.join('\n');
+    expect(text).toContain('同じ名前の変数が 2 件以上あります');
+    expect(text).toContain('行 1: ');
+    expect(text).toContain('行 2: ');
+    expect(r.err.join('\n')).toContain('書き換えられない形の変数が 1 件あります');
+  });
+
+  // 値を復号して読む API が、HTTP は成功（200）で、文字列の値を返さない場合。読めなかった行を「違う値」とみなして書いてはならない
+  it.each([
+    ['decrypted が false で、value の項目が無い', JSON.stringify({ decrypted: false })],
+    ['value が文字列でない', JSON.stringify({ value: 123 })],
+  ])('復号の返事が成功で、%s: 書き込み（POST も PATCH も）が 0 回で、値を読めないと出して止まる', (_label, decryptReply) => {
+    const r = harness({ projects: { [demo]: withOwn(['production', 'preview']), [prod]: [other(1)] }, decryptReply }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(writeCalls(r)).toHaveLength(0);
+    expect(r.created).toHaveLength(0);
+    expect(r.patched).toHaveLength(0);
+    // 本番に作る物があっても、書かない
+    expect(r.state[prod]).toEqual([other(1)]);
+    expect(r.out.join('\n')).toContain('値を読めないため、同じか確かめられません');
+    expect(r.err.join('\n')).toContain('どのプロジェクトにも何も書かずに止めました');
+  });
+
+  it('引数なしで、止まる行がある: 書き込みは 0 回で、終了コードは 0。--apply を付けても止まることを知らせる', () => {
+    const rows = withOwn(['production', 'preview']).map((e) => (e.key === KEYS[0] ? { ...e, target: ['development'] } : e));
     const r = harness({ projects: { [demo]: rows, [prod]: withOwn(['production']) } });
     expect(r.exitCode).toBe(0);
+    expect(writeCalls(r)).toHaveLength(0);
     const text = r.out.join('\n');
-    expect(text).toContain('消す行 1: 入れる先は Development、ブランチの指定はなし、種類は Secret');
-    expect(text).toContain('消す行 1: 入れる先は Production・Preview、ブランチの指定はあり、種類は Config');
-    expect(text).not.toContain('some-branch');
-    expect(text).not.toContain('different');
-    expect(text).not.toContain('id-');
+    expect(text).toContain('--apply を付けて動かしても、どこにも書かずに止まる');
+    expect(text).toContain('書き込みはしていません');
+    expect(text).toContain('--apply を付けても、何も書かずに止まります');
   });
 
-  it('種類・入れる先・ブランチの指定が違う変数も、消すのは同じ名前の変数だけ', () => {
-    const projects = withOwn(['production', 'preview']).map((e): Stored => {
-      if (e.key === KEYS[0]) return { ...e, type: 'plain' };
-      if (e.key === KEYS[1]) return { ...e, target: ['production'] };
-      if (e.key === KEYS[2]) return { ...e, gitBranch: 'some-branch' } as Stored;
-      return e;
-    });
-    const r = harness({ projects: { [demo]: projects, [prod]: withOwn(['production']) } }, ['--apply']);
-    expect(r.exitCode).toBe(0);
-    expect(r.deleted).toHaveLength(3);
-    expect(r.deleted.map((c) => c.deletedId).includes(other(1).id)).toBe(false);
-    expect(r.state[demo].map((e) => e.key).sort()).toEqual([other(1).key, ...KEYS].sort());
-  });
-
-  it('消すのに失敗: 作らずに、読み戻しと前後の比べをして、失敗で終わる。本番には触らない', () => {
-    const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, failDeleteAt: 0 }, ['--apply']);
+  it('止まる行はデモと本番の両方にある: 両方の行ごとの表示を出して、どこにも書かずに止まる', () => {
+    const secret = (key: string, target: string[]): Stored => ({ ...own(key, target), type: 'sensitive', visibility: 'secret' });
+    const r = harness({ projects: { [demo]: [other(1), secret(KEYS[0], ['production', 'preview'])], [prod]: [other(1), secret(KEYS[1], ['production'])] } }, ['--apply']);
     expect(r.exitCode).toBe(1);
-    expect(r.posted).toHaveLength(0);
-    expect(sequenceWithDelete(r.calls)).toEqual([`GET list ${demo}`, `GET list ${prod}`, `DELETE ${demo} ${wrongId}`, `GET list ${demo}`]);
+    expect(writeCalls(r)).toHaveLength(0);
+    expect(r.err.join('\n')).toContain('書き換えられない形の変数が 2 件あります');
+    expect(r.out.filter((l) => l.startsWith('  行 1: ') && l.includes('種類は Secret'))).toHaveLength(2);
+  });
+
+  it('書き換えに失敗: 読み戻しと前後の比べをして、失敗で終わる。本番には触らない。行は書き換わらずに残る', () => {
+    const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, failPostAt: { index: 0, mode: 'exit' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(sequence(r.calls)).toEqual([`GET list ${demo}`, `GET list ${prod}`, `PATCH ${demo} ${KEYS[1]}`, `GET list ${demo}`]);
     const text = r.err.join('\n');
-    expect(text).toContain('消す呼び出しに失敗しました');
+    expect(text).toContain('Vercel への書き込みの呼び出しに失敗しました');
     expect(text).toContain('読み戻して比べた限り、書き込みの前後で変わっていません');
     expect(text).toContain('本番には書かずに止めました');
-    expect(r.out.join('\n')).toContain('入れ直しが終わる前に止まったので、違う中身のまま');
+    expect(r.out.join('\n')).toContain('書き込みが途中で止まったので、まだ決めたとおりでない');
     expect(touchesProd(r)).toHaveLength(0);
-    // 消えていないので、変数は違う中身のまま残っている
+    // 消えてもいない。違う中身のまま残っている
     expect(r.state[demo].find((e) => e.key === KEYS[1])?.value).toBe('different');
   });
 
-  it('消した後、作るのに失敗: 読み戻して比べて失敗で終わる。次の実行は、無い変数として作って成功で終わる', () => {
-    const first = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, failPostAt: { index: 0, mode: 'exit' } }, ['--apply']);
-    expect(first.exitCode).toBe(1);
-    expect(sequenceWithDelete(first.calls)).toEqual([
-      `GET list ${demo}`,
-      `GET list ${prod}`,
-      `DELETE ${demo} ${wrongId}`,
-      `POST ${demo} ${KEYS[1]}`,
-      `GET list ${demo}`,
-    ]);
-    const text = first.err.join('\n');
-    expect(text).toContain('読み戻して比べた限り、書き込みの前後で変わっていません');
-    expect(text).toContain('本番には書かずに止めました');
-    expect(first.out.join('\n')).toContain(`${KEYS[1]}（デモの Production・Preview（全ブランチ））: 消しましたが、作れていません`);
-    expect(first.state[demo].some((e) => e.key === KEYS[1])).toBe(false);
-    expect(touchesProd(first)).toHaveLength(0);
-
-    const second = harness({ projects: first.state, recordDir: first.recordDir }, ['--apply']);
-    expect(second.exitCode).toBe(0);
-    expect(second.deleted).toHaveLength(0);
-    expect(second.posted.map((c) => c.body?.key)).toEqual([KEYS[1]]);
-    expect(second.out.join('\n')).toContain('前からあった変数に変わりはありませんでした');
+  it('書き換えの返事がエラー: 失敗として止まり、本番には書かない', () => {
+    const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, failPostAt: { index: 0, mode: 'error-body' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('返事がエラーでした');
+    expect(touchesProd(r)).toHaveLength(0);
   });
 
-  it('デモは入れ直し、本番は決めたとおり: 本番への書き込み・削除の呼び出しが無い', () => {
+  it('書き換えに失敗した後の次の実行: 同じ判断で書き換えて、成功で終わる（記録と比べて、前からあった変数に変わりが無いことも確かめる）', () => {
+    const first = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, failPostAt: { index: 0, mode: 'exit' } }, ['--apply']);
+    expect(first.exitCode).toBe(1);
+    const second = harness({ projects: first.state, recordDir: first.recordDir }, ['--apply']);
+    expect(second.exitCode).toBe(0);
+    expect(second.created).toHaveLength(0);
+    expect(second.patched.map((c) => c.key)).toEqual([KEYS[1]]);
+    expect(second.out.join('\n')).toContain('前からあった変数に変わりはありませんでした');
+    expect(second.state[demo].find((e) => e.key === KEYS[1])?.value).toBe(VALUES[KEYS[1]]);
+  });
+
+  it('書き換えの返事は成功だが、読み戻すと書き換わっていない: 書いたのに決めたとおりでないと出して、本番には書かず、失敗で終わる', () => {
+    const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) }, dropStored: [KEYS[1]] }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('読み戻した結果が、入れたはずの状態と違います');
+    expect(r.out.join('\n')).toContain('書いたのに、読み戻すと決めたとおりでない');
+    expect(touchesProd(r)).toHaveLength(0);
+  });
+
+  it('デモは書き換え、本番は決めたとおり: 本番への書き込みの呼び出しが無い', () => {
     const r = harness({ projects: { [demo]: wrongValue(), [prod]: withOwn(['production']) } }, ['--apply']);
     expect(r.exitCode).toBe(0);
     expect(touchesProd(r)).toHaveLength(0);
     expect(r.out.join('\n')).toContain('本番は、どれも決めたとおりに入っていたので、書かずに済ませました');
   });
 
-  it('デモも本番も入れ直し: 直前の読み直しでも同じ判断なので、進んで、本番も直る', () => {
+  it('デモも本番も書き換え: 直前の読み直しでも同じ判断なので、進んで、本番も直る', () => {
     const wrongProd = withOwn(['production']).map((e) => (e.key === KEYS[2] ? { ...e, value: 'different' } : e));
     const prodWrongId = wrongProd.find((e) => e.key === KEYS[2])?.id as string;
     const r = harness({ projects: { [demo]: wrongValue(), [prod]: wrongProd } }, ['--apply']);
     expect(r.exitCode).toBe(0);
-    expect(r.deleted.map((c) => `${projectOf(c)} ${c.deletedId}`)).toEqual([`${demo} ${wrongId}`, `${prod} ${prodWrongId}`]);
+    expect(r.patched.map((c) => c.args[1])).toEqual([`/v9/projects/${idOf(demo)}/env/${wrongId}`, `/v9/projects/${idOf(prod)}/env/${prodWrongId}`]);
     expect(r.state[prod].find((e) => e.key === KEYS[2])?.value).toBe(VALUES[KEYS[2]]);
   });
 
-  it('デモの入れ直しが通らなければ、本番の変数は消さない', () => {
+  it('デモの書き換えが通らなければ、本番の変数は書き換えない', () => {
     const wrongProd = withOwn(['production']).map((e) => (e.key === KEYS[2] ? { ...e, value: 'different' } : e));
     const r = harness({ projects: { [demo]: wrongValue(), [prod]: wrongProd }, failPostAt: { index: 0, mode: 'exit' } }, ['--apply']);
     expect(r.exitCode).toBe(1);
     expect(touchesProd(r)).toHaveLength(0);
+  });
+
+  it('変数を消す呼び出しは、どの場面でも無い（-X 付きの呼び出しは、POST と PATCH だけ。作り物が、それ以外を失敗にしている）', () => {
+    const r = harness({ projects: { [demo]: wrongValue(), [prod]: [other(1)] } }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    const methods = writeCalls(r).map((c) => c.args[c.args.indexOf('-X') + 1]);
+    expect(new Set(methods)).toEqual(new Set(['PATCH', 'POST']));
+    expect(r.calls.flatMap((c) => c.args)).not.toContain('--dangerously-skip-permissions');
   });
 });
 
@@ -1079,7 +1125,7 @@ describe('流れ: 想定外の返事・例外', () => {
     });
   }
 
-  it('同じ名前の変数が 2 件以上ある: 値を復号せず、入れ直しの対象として出す（引数なしなので、何も変えない）', () => {
+  it('同じ名前の変数が 2 件以上ある: 値を復号せず、止める行として出す（引数なしなので、何も変えない）', () => {
     const dup = [other(1), { ...own(KEYS[0], ['production']), id: 'id-dup-1' }, { ...own(KEYS[0], ['production']), id: 'id-dup-2' }];
     const r = harness({ projects: { [demo]: dup, [prod]: [other(1)] }, decryptReply: JSON.stringify({}) });
     expect(r.exitCode).toBe(0);

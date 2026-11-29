@@ -6,9 +6,11 @@ import {
   checkWifResourceUsable,
   createFailures,
   diffUntouched,
-  envDeletePath,
+  editFailures,
+  envEditPath,
   envValuePath,
   isOwnConfigShape,
+  needsValue,
   parseArgs,
   parseJson,
   parseRecord,
@@ -67,23 +69,35 @@ describe('planEnvs', () => {
     expect(plan.map((d) => d.action)).toEqual(['keep', 'create']);
   });
 
-  // 消して入れ直す、違う中身の物。違う点の種類ごとに 1 つ
-  const mismatches: [string, Partial<ExistingEnv>][] = [
-    ['値が違う', { value: 'other' }],
-    ['値を読めない', { value: undefined }],
-    ['入れる先が多い', { target: ['production', 'preview'] }],
-    ['入れる先が足りない', { target: [] }],
-    ['入れる先が違う', { target: ['development'] }],
-    ['Secret（sensitive）', { type: 'sensitive', visibility: 'secret', value: undefined }],
-    ['Secret（visibility だけ secret）', { visibility: 'secret' }],
-    ['plain', { type: 'plain', visibility: undefined }],
-    ['ブランチの指定あり', { gitBranch: 'some-branch' }],
-    ['カスタム環境あり', { customEnvironmentIds: ['env-x'] }],
+  // 書き換える物。同じ名前が 1 件だけで、Config で、入れる先が入れる所の中だけで、値を読めて、値か入れる先が違う
+  const wantsTwo = [{ key: 'FAKE_A', value: 'value-a', target: ['production', 'preview'] }];
+  const updates: [string, Partial<ExistingEnv>, string][] = [
+    ['値が違う', { value: 'other', target: ['production', 'preview'] }, '値が違います'],
+    ['入れる先が足りない', { target: ['production'] }, '入れる先が違います'],
+    ['値も入れる先も違う', { value: 'other', target: ['preview'] }, '値と入れる先が違います'],
   ];
+  it.each(updates)('%s なら、その行を ID で指して書き換える', (_name, over, why) => {
+    const plan = planEnvs(wantsTwo, [existing({ key: 'FAKE_A', id: 'id-a', ...over })]);
+    expect(plan[0]).toEqual({ key: 'FAKE_A', action: 'update', id: 'id-a', reason: why });
+  });
 
-  it.each(mismatches)('%s なら、入れ直しにする。消す相手は、その変数の ID だけ', (_name, over) => {
+  // 止まる物。書き換えてよいと言い切れない。理由ごとに 1 つ
+  const stops: [string, Partial<ExistingEnv>, string][] = [
+    ['値を読めない', { value: undefined }, '値を読めないため、同じか確かめられません'],
+    ['入れる先が外にもある（Preview が多い）', { target: ['production', 'preview'] }, '入れる所の外が含まれます'],
+    ['入れる先が外だけ', { target: ['development'] }, '入れる所の外が含まれます'],
+    ['入れる先が空', { target: [] }, '入れる先を読めません'],
+    ['Secret（sensitive）', { type: 'sensitive', visibility: 'secret', value: undefined }, '種類が Config ではありません'],
+    ['Secret（visibility だけ secret）', { visibility: 'secret' }, '種類が Config ではありません'],
+    ['古い形の secret', { type: 'secret', visibility: undefined, value: undefined }, '種類が Config ではありません'],
+    ['plain', { type: 'plain', visibility: undefined }, 'encrypted の Config'],
+    ['ブランチの指定あり', { gitBranch: 'some-branch' }, 'ブランチの指定があります'],
+    ['カスタム環境あり', { customEnvironmentIds: ['env-x'] }, 'カスタム環境が指定されています'],
+  ];
+  it.each(stops)('%s なら、止める。確かめる行は、その変数の ID だけ', (_name, over, why) => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', id: 'id-a', ...over })]);
-    expect(plan[0]).toMatchObject({ action: 'replace', ids: ['id-a'] });
+    expect(plan[0]).toMatchObject({ action: 'stop', ids: ['id-a'] });
+    expect(JSON.stringify(plan[0])).toContain(why);
   });
 
   it('カスタム環境が空の配列なら、そのままにする', () => {
@@ -91,33 +105,33 @@ describe('planEnvs', () => {
     expect(plan[0].action).toBe('keep');
   });
 
-  it('同じ名前が 2 件以上あれば、入れ直しにして、2 件とも消す相手にする', () => {
+  it('同じ名前が 2 件以上あれば、2 件とも中身が決めたとおりでも、止める', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_A', id: 'id-2' })]);
-    expect(plan[0]).toMatchObject({ action: 'replace', ids: ['id-1', 'id-2'] });
+    expect(plan[0]).toMatchObject({ action: 'stop', ids: ['id-1', 'id-2'] });
   });
 
-  it('消す相手に、入れる変数と別の名前の変数は入らない（中身が違っても、種類が違っても）', () => {
+  it('止める行と書き換える行は、入れる変数と同じ名前の変数だけ（ほかの名前の変数は、中身が違っても、種類が違っても入らない）', () => {
     const plan = planEnvs(wanted, [
       existing({ key: 'FAKE_A', id: 'id-a', value: 'other' }),
       existing({ key: 'FAKE_UNRELATED', id: 'id-x', value: 'other' }),
       existing({ key: 'FAKE_UNRELATED_2', id: 'id-y', type: 'plain', visibility: undefined }),
       existing({ key: 'FAKE_B_LIKE', id: 'id-z' }),
     ]);
-    const ids = plan.flatMap((d) => (d.action === 'replace' ? d.ids : []));
+    const ids = plan.flatMap((d) => (d.action === 'update' ? [d.id] : d.action === 'stop' ? d.ids : []));
     expect(ids).toEqual(['id-a']);
   });
 
-  it('plain の入れ直しの理由は、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
+  it('plain の止める理由は、画面で Config と表示される物でも、画面と食い違わない文で出す', () => {
     const reasonOf = (over: Partial<ExistingEnv>) => {
       const d = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', ...over })])[0];
-      return d.action === 'replace' ? d.reason : '';
+      return d.action === 'stop' ? d.reason : '';
     };
     expect(reasonOf({ type: 'plain', visibility: 'config' })).not.toContain('Config ではありません');
     expect(reasonOf({ type: 'plain', visibility: 'config' })).toContain('encrypted の Config');
     expect(reasonOf({ type: 'sensitive', visibility: 'secret', value: undefined })).toContain('Config ではありません');
   });
 
-  it('入れ直しの理由に、値を含めない', () => {
+  it('理由に、値を含めない', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', value: 'existing-fake-value' })]);
     expect(JSON.stringify(plan)).not.toContain('existing-fake-value');
     expect(JSON.stringify(plan)).not.toContain('value-a');
@@ -129,7 +143,39 @@ describe('planEnvs', () => {
   });
 });
 
-// 復号して値を読むかもこれで決まるので、判断（planEnvs）と別に確かめる
+describe('needsValue（値を復号して読む行か）', () => {
+  const w: WantedEnv[] = [{ key: 'FAKE_A', value: 'value-a', target: ['production', 'preview'] }];
+  const row = (over: Partial<ExistingEnv> = {}) => existing({ key: 'FAKE_A', id: 'id-a', target: ['production', 'preview'], ...over });
+
+  it('書き換えてよい形で、同じ名前が 1 件だけの行は、読む', () => {
+    const e = row();
+    expect(needsValue(w, [e], e)).toBe(true);
+  });
+
+  // 判断が値を見ずに止める行は、読まない。判断（planEnvs）と同じ決まりを使っているので、止める理由が増えても、読まない行も同じに増える
+  it.each([
+    ['ブランチの指定がある', { gitBranch: 'some-branch' }],
+    ['カスタム環境がある', { customEnvironmentIds: ['env-x'] }],
+    ['入れる先が外にもある', { target: ['production', 'preview', 'development'] }],
+    ['Secret', { type: 'sensitive', visibility: 'secret' }],
+    ['plain', { type: 'plain', visibility: undefined }],
+  ])('%s 行は、読まない', (_name, over) => {
+    const e = row(over);
+    expect(needsValue(w, [e], e)).toBe(false);
+  });
+
+  it('同じ名前が 2 件ある行は、読まない', () => {
+    const [a, b] = [row({ id: 'id-1' }), row({ id: 'id-2' })];
+    expect(needsValue(w, [a, b], a)).toBe(false);
+  });
+
+  it('入れる変数と別の名前の行は、読まない', () => {
+    const e = existing({ key: 'FAKE_OTHER', target: ['production', 'preview'] });
+    expect(needsValue(w, [e], e)).toBe(false);
+  });
+});
+
+// 書き換えてよい形かの判断（planEnvs と needsValue）が使う。別に確かめる
 describe('isOwnConfigShape', () => {
   it.each([
     ['encrypted の Config', { type: 'encrypted', visibility: 'config' }],
@@ -389,13 +435,23 @@ describe('envValuePath', () => {
   });
 });
 
-describe('envDeletePath', () => {
-  it('区切りや問い合わせの記号を含まない ID なら、消す API のパスを返す', () => {
-    expect(envDeletePath('fake-project', 'fake_ID-1')).toEqual({ ok: true, path: '/v9/projects/fake-project/env/fake_ID-1' });
+describe('envEditPath', () => {
+  it('区切りや問い合わせの記号を含まない ID なら、書き換える API のパスを返す', () => {
+    expect(envEditPath('fake-project', 'fake_ID-1')).toEqual({ ok: true, path: '/v9/projects/fake-project/env/fake_ID-1' });
   });
 
   it.each([[''], ['a/b'], ['a?b'], ['a&b'], ['a b'], ['..'], ['a#b'], ['a%2Fb']])('ID が %j なら、止める', (id) => {
-    expect(envDeletePath('fake-project', id).ok).toBe(false);
+    expect(envEditPath('fake-project', id).ok).toBe(false);
+  });
+});
+
+describe('editFailures', () => {
+  it('変数 1 件のオブジェクトや null は、失敗にしない（成功の形は文書で決まりきっていない。書けたかは読み戻しで確かめる）', () => {
+    for (const body of [{ id: 'x', key: 'K' }, {}, null]) expect(editFailures(body)).toEqual([]);
+  });
+
+  it('error の項目がある返事は、失敗にする', () => {
+    expect(editFailures({ error: { code: 'fake' } })).toEqual(['（返事がエラーでした）']);
   });
 });
 

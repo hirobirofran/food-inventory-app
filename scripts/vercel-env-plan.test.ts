@@ -22,7 +22,7 @@ import {
   planEnvs,
   readEnvList,
   redact,
-  writeItems,
+  writePlan,
   type Check,
   type ExistingEnv,
   type WantedEnv,
@@ -181,25 +181,40 @@ describe('needsValue（値を復号して読む行か）', () => {
 });
 
 // 書き換えてよい形かの判断（planEnvs と needsValue）が使う。別に確かめる
-describe('writeItems（判断から、書く物の一覧を作る）', () => {
+describe('writePlan（全プロジェクトの判断から、書く物の一覧を作る）', () => {
   const two: WantedEnv[] = [wanted[0], wanted[1]];
+  const project = (label: string, existingRows: ExistingEnv[]) => ({ label, wanted: two, plan: planEnvs(two, existingRows) });
 
   it('create は書く物に入り、keep は入らない。update は、判断が決めた行の ID を持つ', () => {
-    const plan = planEnvs(two, [existing({ key: 'FAKE_A', id: 'id-a', value: 'other' })]);
-    expect(plan.map((d) => d.action)).toEqual(['update', 'create']);
-    expect(writeItems(two, plan)).toEqual({ ok: true, items: [{ want: two[0], updateId: 'id-a' }, { want: two[1] }] });
-    const kept = planEnvs(two, [existing({ key: 'FAKE_A', value: 'value-a' }), existing({ key: 'FAKE_B', value: 'value-b' })]);
-    expect(writeItems(two, kept)).toEqual({ ok: true, items: [] });
+    const p = project('デモ', [existing({ key: 'FAKE_A', id: 'id-a', value: 'other' })]);
+    expect(p.plan.map((d) => d.action)).toEqual(['update', 'create']);
+    const r = writePlan([p]);
+    expect(r.ok && r.ready[0].items).toEqual([{ want: two[0], updateId: 'id-a' }, { want: two[1] }]);
+    const kept = project('デモ', [existing({ key: 'FAKE_A', value: 'value-a' }), existing({ key: 'FAKE_B', value: 'value-b' })]);
+    const rk = writePlan([kept]);
+    expect(rk.ok && rk.ready[0].items).toEqual([]);
   });
 
-  it('止まる変数が 1 つでもあれば、書く物は返さず、止まる変数の名前を返す', () => {
-    const plan = planEnvs(two, [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_A', id: 'id-2' })]);
-    expect(writeItems(two, plan)).toEqual({ ok: false, stopped: ['FAKE_A'] });
+  it('止まる変数が 1 つでもあれば、書く物は返さず、止まる変数の名前（プロジェクトの名前付き）を返す', () => {
+    const stopping = project('デモ', [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_A', id: 'id-2' })]);
+    expect(writePlan([stopping])).toEqual({ ok: false, stopped: ['デモの FAKE_A'] });
+  });
+
+  it('どれかのプロジェクトで止まれば、止まらないプロジェクトの書く物も返さない（全部書くか、どこにも書かない）', () => {
+    const fine = project('デモ', []);
+    const stopping = project('本番', [existing({ key: 'FAKE_B', id: 'id-1' }), existing({ key: 'FAKE_B', id: 'id-2' })]);
+    expect(writePlan([fine, stopping])).toEqual({ ok: false, stopped: ['本番の FAKE_B'] });
+  });
+
+  it('止まるものが無ければ、プロジェクトごとの書く物を、元の並びで返し、プロジェクトの項目もそのまま持つ', () => {
+    const r = writePlan([project('デモ', []), project('本番', [existing({ key: 'FAKE_A', value: 'value-a' }), existing({ key: 'FAKE_B', value: 'value-b' })])]);
+    expect(r.ok && r.ready.map((p) => [p.label, p.items.length])).toEqual([['デモ', 2], ['本番', 0]]);
   });
 
   it('書き換える相手は、同じ名前の行の ID（ほかの名前の行の ID にならない）', () => {
-    const plan = planEnvs(two, [existing({ key: 'FAKE_UNRELATED', id: 'id-x', value: 'other' }), existing({ key: 'FAKE_B', id: 'id-b', value: 'other' })]);
-    expect(writeItems(two, plan)).toEqual({ ok: true, items: [{ want: two[0] }, { want: two[1], updateId: 'id-b' }] });
+    const p = project('デモ', [existing({ key: 'FAKE_UNRELATED', id: 'id-x', value: 'other' }), existing({ key: 'FAKE_B', id: 'id-b', value: 'other' })]);
+    const r = writePlan([p]);
+    expect(r.ok && r.ready[0].items).toEqual([{ want: two[0] }, { want: two[1], updateId: 'id-b' }]);
   });
 });
 
@@ -494,6 +509,15 @@ describe('createFailures', () => {
 
   it('名前が返っていなくても、失敗として数える', () => {
     expect(createFailures({ failed: [{ error: { code: 'C', message: 'm' } }] })).toEqual(['（名前が返っていません）（C）']);
+  });
+
+  it('failed の項目が、オブジェクトでない（null など）ときは、例外にせず、形が想定と違うと返す。ほかの項目の名前は消えない', () => {
+    expect(createFailures({ failed: [null, { error: { code: 'C', key: 'FAKE_A' } }, 'x', [1]] })).toEqual([
+      '（返事の形が想定と違います）',
+      'FAKE_A（C）',
+      '（返事の形が想定と違います）',
+      '（返事の形が想定と違います）',
+    ]);
   });
 
   it('コードが返っていなければ、名前だけを返す', () => {

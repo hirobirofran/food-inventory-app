@@ -121,20 +121,29 @@ export function planEnvs(wanted: readonly WantedEnv[], existing: readonly Existi
 // 書く変数。update は、書き換える行の ID（無ければ、作る）
 export type WriteItem = { want: WantedEnv; updateId?: string };
 
-// 判断から、書く物の一覧を作る（keep は書かない）。stop が 1 つでもあれば、書く物は返さず、止まる変数の名前を返す。
-// 書き込む側に stop が届く道を、型でなくす変換を、ここ 1 か所にするため。
+// 全プロジェクトの判断から、書く物の一覧を作る（keep は書かない）。止まる変数が、どこかのプロジェクトに 1 つでもあれば、
+// どこにも書く物を返さず、止まる変数の名前（プロジェクトの名前付き）を返す。
+// 一部のプロジェクトだけ書くと、デモは直って本番は直っていない、のような食い違いが残り、人が状態を把握しにくいため、
+// 「全部書くか、どこにも書かないか」の規則を、書き込みを伴わないこの関数 1 か所に置く（呼ぶ側に散らすと、テストで直接確かめられない）。
+// 書き込む側に stop が届く道を、型でなくす変換も、ここ 1 か所にするため。
 // 書き換える相手の ID は、判断（planEnvs）が、同じ名前の行 1 件だけから決めた物をそのまま使う。
 // 書き込む側で、相手を探し直さない（探し直しと判断が食い違う道を作らないため）
-export function writeItems(wanted: readonly WantedEnv[], plan: readonly Decision[]): { ok: true; items: WriteItem[] } | { ok: false; stopped: string[] } {
-  const stopped = plan.filter((d) => d.action === 'stop').map((d) => d.key);
+type WritePlanInput = { label: string; wanted: readonly WantedEnv[]; plan: readonly Decision[] };
+export function writePlan<P extends WritePlanInput>(
+  projects: readonly P[],
+): { ok: true; ready: (P & { items: WriteItem[] })[] } | { ok: false; stopped: string[] } {
+  const stopped = projects.flatMap((p) => p.plan.filter((d) => d.action === 'stop').map((d) => `${p.label}の ${d.key}`));
   if (stopped.length > 0) return { ok: false, stopped };
-  const items = wanted.flatMap((want): WriteItem[] => {
-    const d = plan.find((x) => x.key === want.key);
-    if (d?.action === 'create') return [{ want }];
-    if (d?.action === 'update') return [{ want, updateId: d.id }];
-    return [];
-  });
-  return { ok: true, items };
+  const ready = projects.map((p) => ({
+    ...p,
+    items: p.wanted.flatMap((want): WriteItem[] => {
+      const d = p.plan.find((x) => x.key === want.key);
+      if (d?.action === 'create') return [{ want }];
+      if (d?.action === 'update') return [{ want, updateId: d.id }];
+      return [];
+    }),
+  }));
+  return { ok: true, ready };
 }
 
 // 行を、2 つの一覧の間で比べる。変わった変数の名前を返す（値は返さない）。比べる項目の組をここ 1 か所にして、
@@ -220,15 +229,15 @@ export const DESTINATIONS: readonly Destination[] = [
 //
 // 防げないのは、最初の設定（infra/bootstrap/bootstrap.sh）のときに名前を逆に渡し、そのまま適用されていた場合。
 // 一覧の名前も、元は同じ .env.local から来るため。その場合は、一覧と書いた名前が揃って逆になり、照合は通る
-export const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
+const WORKLOAD_IDENTITY_USER_ROLE = 'roles/iam.workloadIdentityUser';
 export type BorrowerScope = { projectNumber: string; poolId: string; teamSlug: string };
 // チームとプロジェクトの名前の形。入口の確かめ（NAME_SHAPE）と、借りられる相手の一覧からの取り出しが、同じ形を使うため
 // （別々に書くと、入口は通るのに一覧からは取り出せない名前ができ、本当の理由と違う文で止まる）
 const NAME = '[A-Za-z0-9][A-Za-z0-9._-]*';
 export const NAME_SHAPE = new RegExp(`^${NAME}$`);
-const BORROWER_REST = new RegExp(`^(${NAME}):environment:([A-Za-z0-9_-]+)$`);
-// チームの名前の後ろ（:project:<プロジェクト>:environment:<環境>）が、BORROWER_REST と同じ形か
-const OTHER_TEAM_REST = new RegExp(`^(${NAME}):project:${NAME}:environment:[A-Za-z0-9_-]+$`);
+// 借りられる相手の、subject の owner: より後ろ。チーム・プロジェクト・環境を、1 本で取り出す。
+// チームを別に取り出すのは、チームの名前だけが違う相手（VERCEL_TEAM_SLUG の書き間違い）を、読み解けない相手と分けて扱うため
+const MEMBER_REST = new RegExp(`^(${NAME}):project:(${NAME}):environment:([A-Za-z0-9_-]+)$`);
 
 // 許可の一覧は、gcloud が返した JSON の文字列のまま受ける。JSON でないときの扱いも、ここで決めるため
 export function checkBorrowers(
@@ -246,29 +255,23 @@ export function checkBorrowers(
   if (mine.some((b) => b.condition !== undefined)) return unreadable('条件が付いた許可があります');
   if (mine.some((b) => !isStrArray(b.members))) return unreadable('相手の形が想定と違います');
 
-  const teamBase = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:`;
-  const prefix = `${teamBase}${scope.teamSlug}:project:`;
-  const actual = new Set<string>();
-  const otherTeams = new Set<string>();
+  const base = `principal://iam.googleapis.com/projects/${scope.projectNumber}/locations/global/workloadIdentityPools/${scope.poolId}/subject/owner:`;
+  const parsedMembers: { team: string; project: string; env: string }[] = [];
   for (const member of mine.flatMap((b) => b.members as string[])) {
-    const m = member.startsWith(prefix) ? BORROWER_REST.exec(member.slice(prefix.length)) : null;
-    const otherTeam = member.startsWith(teamBase) ? OTHER_TEAM_REST.exec(member.slice(teamBase.length)) : null;
-    if (m) {
-      actual.add(`${m[1]}:${m[2]}`);
-    } else if (otherTeam) {
-      // 番号とプールは合い、チームの名前だけが違う。VERCEL_TEAM_SLUG の書き間違いで起きる
-      otherTeams.add(otherTeam[1]);
-    } else {
-      return unreadable('想定と違う形の相手があります');
-    }
+    const m = member.startsWith(base) ? MEMBER_REST.exec(member.slice(base.length)) : null;
+    if (!m) return unreadable('想定と違う形の相手があります');
+    parsedMembers.push({ team: m[1], project: m[2], env: m[3] });
   }
-  if (otherTeams.size > 0) {
-    // 別のチームが 1 種類だけで、合う相手が 1 つも無いときだけ、書き間違いと分かる文で止める。
+  const teams = new Set(parsedMembers.map((m) => m.team));
+  if ([...teams].some((t) => t !== scope.teamSlug)) {
+    // 番号とプールは合い、チームの名前だけが違う。VERCEL_TEAM_SLUG の書き間違いで起きる。
+    // 別のチームが 1 種類だけで、合うチームの相手が 1 つも無いときだけ、書き間違いと分かる文で止める。
     // 一部だけが違うときや、別のチームが 2 種類以上あるときは、書き間違いと言い切れない
-    if (actual.size > 0 || otherTeams.size > 1) return unreadable('想定と違う形の相手があります');
+    if (teams.size > 1) return unreadable('想定と違う形の相手があります');
     return stop('VERCEL_TEAM_SLUG が、アプリのサービスアカウントを借りられる相手のチームと一致しません。VERCEL_TEAM_SLUG を確かめてください。Vercel の変数を読まずに止めます。');
   }
 
+  const actual = new Set(parsedMembers.map((m) => `${m.project}:${m.env}`));
   const expectedFor = (n: Readonly<Record<ProjectRole, string>>) =>
     new Set(DESTINATIONS.flatMap((d) => d.environments.map((env) => `${n[d.role]}:${env}`)));
   const same = (a: ReadonlySet<string>, b: ReadonlySet<string>) => a.size === b.size && [...a].every((x) => b.has(x));
@@ -291,7 +294,7 @@ export function checkWifResourceUsable(text: string, what: string): Check {
   const unreadable = stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
   const parsed = parseJson(text);
   if (!parsed.ok || !isRecord(parsed.value)) return unreadable;
-  const { state, disabled } = parsed.value as { state?: unknown; disabled?: unknown };
+  const { state, disabled } = parsed.value;
   if (disabled !== undefined && typeof disabled !== 'boolean') return unreadable;
   if (state !== 'ACTIVE') return stop(`GCP の${what}が、有効な状態ではありません（削除の予約中などです）。`);
   if (disabled === true) return stop(`GCP の${what}が、無効にされています。`);
@@ -339,28 +342,27 @@ export function parseEnvRows(rows: readonly unknown[], fail: (what: string) => R
   const envs: ExistingEnv[] = [];
   for (const row of rows) {
     if (!isRecord(row)) return fail('行');
-    const e = row;
-    if (!isStr(e.id) || e.id === '' || seen.has(e.id)) return fail('ID');
-    seen.add(e.id);
-    if (!isStr(e.key) || !isStr(e.type)) return fail('名前か種類');
-    if (!isStrOrNone(e.visibility) || !isStrOrNone(e.gitBranch)) return fail('項目');
+    if (!isStr(row.id) || row.id === '' || seen.has(row.id)) return fail('ID');
+    seen.add(row.id);
+    if (!isStr(row.key) || !isStr(row.type)) return fail('名前か種類');
+    if (!isStrOrNone(row.visibility) || !isStrOrNone(row.gitBranch)) return fail('項目');
     // 文書は target を「配列か、production などの文字列」とする。項目が無い行も許す
-    if (!(e.target === undefined || e.target === null || isStr(e.target) || isStrArray(e.target))) return fail('入れる先');
-    if (!(e.customEnvironmentIds === undefined || e.customEnvironmentIds === null || isStrArray(e.customEnvironmentIds))) return fail('カスタム環境');
-    if (!(e.updatedAt === undefined || e.updatedAt === null || typeof e.updatedAt === 'number')) return fail('更新日時');
+    if (!(row.target === undefined || row.target === null || isStr(row.target) || isStrArray(row.target))) return fail('入れる先');
+    if (!(row.customEnvironmentIds === undefined || row.customEnvironmentIds === null || isStrArray(row.customEnvironmentIds))) return fail('カスタム環境');
+    if (!(row.updatedAt === undefined || row.updatedAt === null || typeof row.updatedAt === 'number')) return fail('更新日時');
     envs.push({
-      id: e.id,
-      key: e.key,
-      type: e.type,
+      id: row.id,
+      key: row.key,
+      type: row.type,
       // 項目を省かずに null で返す行もある。項目なしと同じに扱うため、ここでそろえ、使う側が null を考えなくてよいようにする。
       // null のままだと、isOwnConfigShape（項目が無いときは通す）が、null を secret などと同じに弾き、
       // 値を読める Config の行が、毎回、書き換えられない形として止まるため
-      visibility: e.visibility ?? undefined,
+      visibility: row.visibility ?? undefined,
       // 文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
-      target: isStr(e.target) ? [e.target] : (e.target ?? []),
-      gitBranch: e.gitBranch ?? undefined,
-      customEnvironmentIds: e.customEnvironmentIds ?? undefined,
-      updatedAt: e.updatedAt ?? undefined,
+      target: isStr(row.target) ? [row.target] : (row.target ?? []),
+      gitBranch: row.gitBranch ?? undefined,
+      customEnvironmentIds: row.customEnvironmentIds ?? undefined,
+      updatedAt: row.updatedAt ?? undefined,
       // 一覧の value は、Config でも暗号文で判断に使えないので、写さない
     });
   }
@@ -388,7 +390,7 @@ export function readEnvList(body: unknown): Check<{ envs: ExistingEnv[] }> {
 // 書き込む前の一覧の記録（値を含めない）。前後の比べに使う項目だけを持つ。
 // 次の実行で、書き込みの後に確かめられなかったプロジェクトを、書き込む前と比べるため。
 // 変数の ID とプロジェクトの ID は環境固有の識別子なので、記録は .gitignore で外したフォルダに置く
-export const RECORD_VERSION = 1;
+const RECORD_VERSION = 1;
 export function buildRecord(projectId: string, envs: readonly ExistingEnv[]): string {
   const rows = envs.map(({ id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt }) => ({
     id, key, type, visibility, target, gitBranch, customEnvironmentIds, updatedAt,
@@ -400,10 +402,10 @@ export function parseRecord(text: string, projectId: string): Check<{ envs: Exis
   const unreadable = (what: string) => stop(`書き込む前の記録を読めません（${what}）。`);
   const parsed = parseJson(text);
   if (!parsed.ok || !isRecord(parsed.value)) return unreadable('JSON として読めない');
-  const r = parsed.value as { version?: unknown; projectId?: unknown; envs?: unknown };
-  if (r.version !== RECORD_VERSION || !Array.isArray(r.envs)) return unreadable('形が想定と違う');
-  if (r.projectId !== projectId) return unreadable('別のプロジェクトの記録');
-  return parseEnvRows(r.envs, (what) => unreadable(`想定と違う形の${what}がある`));
+  const { version, projectId: recordProjectId, envs } = parsed.value;
+  if (version !== RECORD_VERSION || !Array.isArray(envs)) return unreadable('形が想定と違う');
+  if (recordProjectId !== projectId) return unreadable('別のプロジェクトの記録');
+  return parseEnvRows(envs, (what) => unreadable(`想定と違う形の${what}がある`));
 }
 
 // 作成の API の 201 の返事は、failed（配列）が必須の物（返事の形は
@@ -415,12 +417,14 @@ export function parseRecord(text: string, projectId: string): Check<{ envs: Exis
 // failed の各項目には値（error.value）も入るので、名前と理由のコードだけを返す
 export function createFailures(body: unknown): string[] {
   if (!isRecord(body)) return ['（返事の形が想定と違います）'];
-  const b = body as { error?: unknown; failed?: unknown };
-  if (b.error !== undefined) return ['（返事がエラーでした）'];
-  if (!Array.isArray(b.failed)) return ['（返事の形が想定と違います）'];
-  return b.failed.map((f: { error?: { key?: unknown; envVarKey?: unknown; code?: unknown } }) => {
-    const key = f.error?.key ?? f.error?.envVarKey;
-    const code = f.error?.code;
+  if (body.error !== undefined) return ['（返事がエラーでした）'];
+  if (!Array.isArray(body.failed)) return ['（返事の形が想定と違います）'];
+  return body.failed.map((f: unknown) => {
+    // 項目が null などだと、名前を読もうとして例外になり、失敗した変数の名前が案内から消えるため、形を確かめる
+    if (!isRecord(f)) return '（返事の形が想定と違います）';
+    const err = isRecord(f.error) ? f.error : undefined;
+    const key = err?.key ?? err?.envVarKey;
+    const code = err?.code;
     return `${typeof key === 'string' ? key : '（名前が返っていません）'}${typeof code === 'string' ? `（${code}）` : ''}`;
   });
 }

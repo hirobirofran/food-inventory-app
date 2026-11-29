@@ -72,7 +72,7 @@ const VALUES: Record<string, string> = {
 type Stored = { id: string; key: string; value: string; type: string; visibility: string; target: string[]; updatedAt: number };
 // body があるのは書き込み（作る POST か、書き換える PATCH）。key は、書き込んだ変数の名前（PATCH は、状態から引く）
 type Call = { cmd: string; args: string[]; body?: Record<string, unknown>; method?: string; key?: string; recordExisted?: boolean };
-// unexpected は、返事の形が想定と違い（failed の中身が null）、ファイル操作でも Stop でもない例外が出る場合
+// unexpected は、外のコマンドの呼び出しが例外を投げる（ファイル操作でも Stop でもない想定外の例外）場合
 // not-json は、コマンドは成功したが、返事が JSON でない場合。null-reply は、返事が JSON の null の場合
 type PostFailure = 'exit' | 'error-body' | 'failed-list' | 'unexpected' | 'not-json' | 'null-reply';
 // プロジェクトの ID は、名前の前に prj_ を付けた物にする。名前と ID を、呼び出しの中で取り違えると、作り物が知らない呼び出しで落ちる
@@ -98,6 +98,8 @@ type Options = {
   whoamiFails?: string;
   // true にすると、vercel whoami が、期限を超えて止められる
   whoamiTimesOut?: boolean;
+  // true にすると、vercel whoami が、書き込みの前の、どの Stop にも包まれていない所で、想定外の例外を投げる
+  throwOnWhoami?: boolean;
   // true にすると、--version も失敗する（コマンドが入っていない）
   versionFails?: boolean;
   // gcloud auth list の標準出力。省くと、アカウントが 1 つ
@@ -174,6 +176,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
     const call: Call = { cmd, args };
     calls.push(call);
     if (args[0] === '--version') return options.versionFails ? ng('Error: fake not found') : ok('fake 1.0\n');
+    if (cmd === 'vercel' && args[0] === 'whoami' && options.throwOnWhoami) throw new TypeError('fake unexpected: C:\\Users\\fake-os-user\\x');
     if (cmd === 'vercel' && args[0] === 'whoami' && options.whoamiTimesOut) return { ok: false, stdout: '', stderr: '', timedOut: true };
     if (cmd === 'vercel' && args[0] === 'whoami') return options.whoamiFails ? ng(options.whoamiFails) : ok(options.whoamiOut ?? 'fake-user\n');
     if (cmd === 'vercel' && args[0] === 'api') {
@@ -216,7 +219,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
           if (options.failPostAt?.index === index) {
             if (options.failPostAt.mode === 'exit') return ng('Error: fake post failure');
             if (options.failPostAt.mode === 'error-body') return ok(JSON.stringify({ error: { code: 'fake' } }));
-            if (options.failPostAt.mode === 'unexpected') return ok(JSON.stringify({ failed: [null] }));
+            if (options.failPostAt.mode === 'unexpected') throw new TypeError('fake unexpected');
             if (options.failPostAt.mode === 'not-json') return ok('<html>fake gateway page</html>');
             if (options.failPostAt.mode === 'null-reply') return ok('null');
             return ok(JSON.stringify({ failed: [{ error: { key: call.key, code: 'fake_code', value: 'x' } }] }));
@@ -519,7 +522,9 @@ describe('流れ: 違う中身で入っている変数を、その行だけ書�
     const text = r.err.join('\n');
     expect(text).toContain('Vercel への書き込みの呼び出しに失敗しました');
     expect(text).toContain('読み戻して比べた限り、書き込みの前後で変わっていません');
-    expect(text).toContain('本番には書かずに止めました');
+    // 本番は全部決めたとおりで、書く物が無いので、「本番には書かずに止めました」とは言わない（書く物が残っているように読めるため）
+    expect(text).not.toContain('本番には');
+    expect(text).toContain('書き込みの途中で止めました');
     expect(r.out.join('\n')).toContain('書き込みが途中で止まったので、まだ決めたとおりでない');
     expect(touchesProd(r)).toHaveLength(0);
     // 消えてもいない。違う中身のまま残っている
@@ -1031,6 +1036,8 @@ describe('流れ: 書き込む前の記録', () => {
     expect(r.posted).toHaveLength(0);
     const text = r.err.join('\n');
     expect(text).toContain('書き込む前の記録を保存できませんでした（ENOSPC）');
+    // 止まるのがどのプロジェクトかが分かる文にする（先に書いたプロジェクトがあるときに、全体の話と読まれないため）
+    expect(text).toContain('デモには何も書かずに止めます');
     expect(text).not.toContain('fake-rec-');
   });
 
@@ -1350,5 +1357,53 @@ describe('流れ: 想定外の返事・例外', () => {
     // 上の確かめが意味を持つよう、エラーの本文に、ユーザー名が本当に入っていることも確かめる
     expect(FAKE_RM_ERROR).toContain('fake-os-user');
     expect(text).not.toContain('fake-os-user');
+  });
+});
+
+describe('流れ: 後に書く物が無いプロジェクトは、書かずに止めた先に入れない', () => {
+  it('デモで止まり、本番は全部入っている: 本番に書く物は残っていないので、「本番には書かずに止めました」と出さない', () => {
+    const r = harness({ projects: { [demo]: [other(1)], [prod]: withOwn(['production']) }, failPostAt: { index: 1, mode: 'exit' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).not.toContain('本番には');
+  });
+
+  it('デモで止まり、本番にも書く物がある: 「本番には書かずに止めました」と出す', () => {
+    const r = harness({ failPostAt: { index: 1, mode: 'exit' } }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    expect(r.err.join('\n')).toContain('本番には書かずに止めました');
+  });
+});
+
+describe('流れ: 伏せる処理は、外から取った文字列だけにかける', () => {
+  it('識別子が固定の案内文の一部と重なっても、案内文は伏せ字にならない（手で消すファイルの名前が読める）', () => {
+    // 利用者の名前が json だと、識別子として伏せる対象になる。固定の案内の demo.json の json が *** になってはいけない
+    const dir = mkdtempSync(join(tmpdir(), 'fake-rec-'));
+    recordDirs.push(dir);
+    writeFileSync(join(dir, 'demo.json'), 'not json');
+    const r = harness({ whoamiOut: 'json\n', recordDir: dir }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('demo.json');
+    expect(text).not.toContain('***');
+  });
+
+  it('同じ識別子が、外のコマンドの標準エラーに混ざったときは、伏せる', () => {
+    const r = harness({ whoamiOut: 'json\n', policyFails: 'Error: denied for json' }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('denied for ***');
+    expect(text).not.toContain('denied for json');
+  });
+});
+
+describe('流れ: 想定外の例外', () => {
+  it('Stop に包まれていない所で想定外の例外が出ても、スタックトレースやパスを出さず、種類だけを添えた文で、失敗で終わる', () => {
+    const r = harness({ throwOnWhoami: true }, ['--apply']);
+    expect(r.exitCode).toBe(1);
+    const text = r.err.join('\n');
+    expect(text).toContain('想定外のエラーが起きました（TypeError）');
+    expect(text).not.toContain('fake-os-user');
+    expect(text).not.toContain('    at ');
+    expect(r.posted).toHaveLength(0);
   });
 });

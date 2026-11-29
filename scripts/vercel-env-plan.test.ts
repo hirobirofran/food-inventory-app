@@ -5,12 +5,14 @@ import {
   checkProjectsDiffer,
   checkWifResourceUsable,
   createFailures,
+  describeKind,
   diffOwnRows,
   diffUntouched,
   editFailures,
   envEditPath,
   envValuePath,
   isOwnConfigShape,
+  isRecord,
   meaningfulLines,
   needsValue,
   parseArgs,
@@ -20,6 +22,7 @@ import {
   planEnvs,
   readEnvList,
   redact,
+  writeItems,
   type Check,
   type ExistingEnv,
   type WantedEnv,
@@ -178,6 +181,28 @@ describe('needsValue（値を復号して読む行か）', () => {
 });
 
 // 書き換えてよい形かの判断（planEnvs と needsValue）が使う。別に確かめる
+describe('writeItems（判断から、書く物の一覧を作る）', () => {
+  const two: WantedEnv[] = [wanted[0], wanted[1]];
+
+  it('create は書く物に入り、keep は入らない。update は、判断が決めた行の ID を持つ', () => {
+    const plan = planEnvs(two, [existing({ key: 'FAKE_A', id: 'id-a', value: 'other' })]);
+    expect(plan.map((d) => d.action)).toEqual(['update', 'create']);
+    expect(writeItems(two, plan)).toEqual({ ok: true, items: [{ want: two[0], updateId: 'id-a' }, { want: two[1] }] });
+    const kept = planEnvs(two, [existing({ key: 'FAKE_A', value: 'value-a' }), existing({ key: 'FAKE_B', value: 'value-b' })]);
+    expect(writeItems(two, kept)).toEqual({ ok: true, items: [] });
+  });
+
+  it('止まる変数が 1 つでもあれば、書く物は返さず、止まる変数の名前を返す', () => {
+    const plan = planEnvs(two, [existing({ key: 'FAKE_A', id: 'id-1' }), existing({ key: 'FAKE_A', id: 'id-2' })]);
+    expect(writeItems(two, plan)).toEqual({ ok: false, stopped: ['FAKE_A'] });
+  });
+
+  it('書き換える相手は、同じ名前の行の ID（ほかの名前の行の ID にならない）', () => {
+    const plan = planEnvs(two, [existing({ key: 'FAKE_UNRELATED', id: 'id-x', value: 'other' }), existing({ key: 'FAKE_B', id: 'id-b', value: 'other' })]);
+    expect(writeItems(two, plan)).toEqual({ ok: true, items: [{ want: two[0] }, { want: two[1], updateId: 'id-b' }] });
+  });
+});
+
 describe('diffOwnRows（入れる変数の行そのものの比べ）', () => {
   const row = (over: Partial<ExistingEnv> = {}) => existing({ key: 'FAKE_A', id: 'id-a', value: 'v1', updatedAt: 10, ...over });
   const keys = ['FAKE_A', 'FAKE_B'];
@@ -203,6 +228,21 @@ describe('diffOwnRows（入れる変数の行そのものの比べ）', () => {
   it('入れる変数以外の行は、見ない。返すのは名前だけで、値は含まない', () => {
     expect(diffOwnRows([existing({ key: 'FAKE_UNRELATED', value: 'x' })], [existing({ key: 'FAKE_UNRELATED', value: 'y' })], keys)).toEqual([]);
     expect(JSON.stringify(diffOwnRows([row()], [row({ value: 'v-secret' })], keys))).not.toContain('v-');
+  });
+});
+
+describe('isRecord と describeKind', () => {
+  it('isRecord は、オブジェクトだけを通し、null と配列と文字列は通さない', () => {
+    expect([{}, { a: 1 }].every(isRecord)).toBe(true);
+    expect([null, undefined, [], 'x', 1].some(isRecord)).toBe(false);
+  });
+
+  it('describeKind は、画面の呼び方（Config か Secret）に合わせる', () => {
+    expect(describeKind({ type: 'encrypted', visibility: 'config' })).toBe('Config');
+    expect(describeKind({ type: 'plain', visibility: undefined })).toBe('Config');
+    expect(describeKind({ type: 'sensitive', visibility: 'secret' })).toBe('Secret');
+    expect(describeKind({ type: 'secret', visibility: undefined })).toBe('Secret');
+    expect(describeKind({ type: 'system', visibility: undefined })).toBe('Config でも Secret でもない形');
   });
 });
 

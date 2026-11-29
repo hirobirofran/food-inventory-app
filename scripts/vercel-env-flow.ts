@@ -8,11 +8,13 @@ import {
   checkWifResourceUsable,
   createFailures,
   DESTINATIONS,
+  describeKind,
   diffOwnRows,
   diffUntouched,
   editFailures,
   envEditPath,
   envValuePath,
+  isRecord,
   meaningfulLines,
   needsValue,
   parseArgs,
@@ -24,11 +26,13 @@ import {
   redact,
   stop,
   VERCEL_ID_SHAPE,
+  writeItems,
   type Check,
   type Decision,
   type Destination,
   type ExistingEnv,
   type WantedEnv,
+  type WriteItem,
 } from './vercel-env-plan';
 
 // Vercel のアプリが鍵なしで GCP の権限を借りる（WIF）ための値を、本番とデモのプロジェクトに入れる。
@@ -78,7 +82,9 @@ type Project = Destination & { name: string; wanted: WantedEnv[] };
 type Resolved = Project & { id: string };
 // 書き込む前に読んだ、前からある変数と、それを見た判断を、プロジェクトごとに 1 つにまとめた物。
 // 別々の配列を同じ添字で引く形だと、並びを変えたときに、添字がずれても型が通ってしまうため
-type Checked = Resolved & { before: ExistingEnv[]; plan: Decision[] };
+type Checked = Resolved & { before: ExistingEnv[]; plan: Decision[]; write: ReturnType<typeof writeItems> };
+// 止まる変数が 1 つも無いと分かった物。書く物の一覧を持つ（writeItems）。書き込む側は、この型だけを受ける
+type Ready = Resolved & { before: ExistingEnv[]; plan: Decision[]; items: WriteItem[] };
 
 // 止めるときは、終了させずに投げる。process.exit は finally を動かさないので、
 // 一時ファイルを消す前に終わってしまうため。投げた物は main の外で受けて、表示してから終わる
@@ -93,16 +99,15 @@ function die(...lines: string[]): never {
 
 // Stop を、止める理由の返り値に変える。この変換は、ここ 1 か所だけにする。
 // 書き込みも、その後の読み戻しも、失敗してもすぐには止めず、そこまでにやったことと確かめられなかったことを並べて止めたいので、
-// 投げずに受ける。Stop 以外（作りの誤り）は握りつぶさない。
-// ただし unexpected を渡した所は、想定外の例外も、その文の理由に変えて返す。書き込みも、その後の読み戻しも、
-// 想定外で落ちると「書いたが確かめられていない」の案内が出ず、読者が理由の分からないままもう一度動かしてしまうため
-function attempt<T>(fn: () => T, unexpected?: string): Check<{ value: T }> {
+// 投げずに受ける。想定外の例外も、unexpected の文の理由に変えて返す。書き込みも、その後の読み戻しも、
+// 想定外で落ちると「書いたが確かめられていない」の案内が出ず、読者が理由の分からないままもう一度動かしてしまうため。
+// unexpected を必須にするのは、足した呼び出しが、この文を付け忘れて、想定外の例外で案内なしに落ちることを、型で防ぐため
+function attempt<T>(fn: () => T, unexpected: string): Check<{ value: T }> {
   try {
     return { ok: true, value: fn() };
   } catch (e) {
     if (e instanceof Stop) return stop(e.lines.join('\n'));
-    if (unexpected === undefined) throw e;
-    return stop(`${unexpected}${kindOf((e as { name?: unknown } | null)?.name)}。`);
+    return stop(`${unexpected}${kindOf(e, 'name')}。`);
   }
 }
 
@@ -125,12 +130,10 @@ type Ctx = { deps: Deps; secrets: string[] };
 
 // 引数の形は、外のコマンドを呼ぶ前にここで確かめる。入口でなくここで行うのは、作り物に差し替えたテストでも、
 // 実際に渡す引数が同じ制約を通ることを確かめるため。
-// 切ってから伏せると、識別子が切れ目をまたいだときに、残りの前半が元の文字列と一致せず伏せられない。
-// 出口（execute の catch）より先に切るので、ここだけは切る前に伏せる
+// 渡す引数は、固定の文字列か、SAFE_ARG より狭い形（識別子の形や VERCEL_ID_SHAPE）を通った物だけなので、ここで止まるのは作りの誤りのとき。
+// そのとき引数の断片は要らない。出すと、伏せるのは出口（execute の catch）の 1 か所、という決まりに、ここだけの例外ができるため
 function exec(ctx: Ctx, cmd: string, args: string[], opts: { cwd?: string } = {}): Run {
-  for (const arg of args) {
-    if (!SAFE_ARG.test(arg)) die(`外のコマンドに渡せない文字が引数に含まれています（${redact(arg, ctx.secrets).slice(0, 20)}）。`);
-  }
+  if (args.some((arg) => !SAFE_ARG.test(arg))) die('外のコマンドに渡せない文字が引数に含まれています。作りの誤りなので、何も呼ばずに止めます。');
   return ctx.deps.run(cmd, args, opts);
 }
 
@@ -197,7 +200,7 @@ function vercelJson(ctx: Ctx, scope: string, path: string, call: VercelCall): un
 // （確かめる前に足すと、想定外の短い文字列が、固定の文の一部まで伏せてしまう）
 function resolveProject(ctx: Ctx, slug: string, teamId: string, p: Project): string {
   const body = vercelJson(ctx, slug, `/v9/projects/${p.name}`, { failure: `${p.label}のプロジェクトを、名前から Vercel で引けませんでした。` });
-  const { id, accountId } = (typeof body === 'object' && body !== null && !Array.isArray(body) ? body : {}) as { id?: unknown; accountId?: unknown };
+  const { id, accountId } = isRecord(body) ? body : ({} as { id?: unknown; accountId?: unknown });
   if (typeof id !== 'string' || !VERCEL_ID_SHAPE.test(id) || typeof accountId !== 'string' || !VERCEL_ID_SHAPE.test(accountId)) {
     die(`${p.label}のプロジェクトを引く Vercel の API の返事に、プロジェクトの ID か持ち主のチームの ID が、想定の形でありません。確かめきれないので、Vercel の変数を読まずに止めます。`);
   }
@@ -229,13 +232,12 @@ function decryptOwn(ctx: Ctx, scope: string, project: string, envs: readonly Exi
       failure: `${e.key} の値を、Vercel から復号して読めませんでした（変数の一覧は読めています）。`,
     });
     // 返事が JSON の null や数値でも、値を読もうとして落ちず、案内の文で止める（一覧の読み取りも、同じく形を確かめている）
-    if (typeof one !== 'object' || one === null) die(`${e.key} の値を返す Vercel の API の返事の形が、想定と違います。`);
+    if (!isRecord(one)) die(`${e.key} の値を返す Vercel の API の返事の形が、想定と違います。`);
     // 読めた値として扱うのは、decrypted が true で、value が文字列のときだけ。
     // decrypted が false の返事に value（暗号文など）が付いていても、平文と取り違えて「違う値」とみなし、書き換えないようにするため。
     // 文書の 200 の schema で、decrypted は必須の真偽値（https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
     // それ以外は、値を読めなかった行として扱う。判断が、値を読めない行は書き換えずに止める（planEnvs）
-    const { decrypted, value } = one as { decrypted?: unknown; value?: unknown };
-    return { ...e, value: decrypted === true && typeof value === 'string' ? value : undefined };
+    return { ...e, value: one.decrypted === true && typeof one.value === 'string' ? one.value : undefined };
   });
 }
 
@@ -250,15 +252,6 @@ const targetName = (t: string) => TARGET_NAMES[t] ?? t;
 // 入れる先として出すときは、ブランチを絞らずに入れるので、Preview は「全ブランチ」と書く
 function describeTargets(targets: readonly string[]): string {
   return targets.map((t) => (t === 'preview' ? 'Preview（全ブランチ）' : targetName(t))).join('・');
-}
-
-// 種類は、Vercel の画面の呼び方（Config か Secret）に合わせる。
-// 値を読み戻せる形（visibility が config、または項目が無い encrypted か plain）だけを Config と出す。
-// それ以外の古い形の secret や system まで Config と出すと、読めない行を読める行と取り違えさせるため
-function describeKind(e: ExistingEnv): string {
-  if (e.type === 'sensitive' || e.type === 'secret' || e.visibility === 'secret') return 'Secret';
-  if (e.visibility === 'config' || (e.visibility === undefined && (e.type === 'encrypted' || e.type === 'plain'))) return 'Config';
-  return 'Config でも Secret でもない形';
 }
 
 // 行の、いまの入れる先・ブランチの指定・種類。値と ID は載せない。
@@ -324,7 +317,11 @@ function reportAfterWrite(ctx: Ctx, project: Project, decisions: Decision[], wri
 }
 
 // エラーの本文には、OS のユーザー名を含むパスが入りうるので出さず、種類を表す短い名前（EPERM、TypeError など）だけを添える
-const kindOf = (v: unknown) => (typeof v === 'string' && /^[A-Za-z0-9_]+$/.test(v) ? `（${v}）` : '');
+// 例外から、code か name の項目を取り出す所もここに置く。呼ぶ側が、本文（e.message）を出す道を、書き写さないで済むため
+const kindOf = (e: unknown, field: 'code' | 'name' = 'code') => {
+  const v = (e as Record<string, unknown> | null)?.[field];
+  return typeof v === 'string' && /^[A-Za-z0-9_]+$/.test(v) ? `（${v}）` : '';
+};
 
 // ファイルの操作のエラー（ディスクの空き、他のプロセスによるロックなど）を、起きたその場で Stop に変える。
 // post の中でそれ以外の例外が出たときと、文を分けるため（ファイルやディスクを疑わせる文を、別の原因で出さない）
@@ -332,12 +329,9 @@ function fileStep<T>(fn: () => T): T {
   try {
     return fn();
   } catch (e) {
-    return die(`書き込みの途中で、本文のファイルの操作に失敗しました${kindOf((e as { code?: unknown } | null)?.code)}。`);
+    return die(`書き込みの途中で、本文のファイルの操作に失敗しました${kindOf(e)}。`);
   }
 }
-
-// 書く変数。update は、書き換える行の ID（無ければ、作る）
-type WriteItem = { want: WantedEnv; update?: { id: string } };
 
 // 失敗は Stop で投げる。呼ぶ側（applyProject）が attempt で受けて、読み戻しと前後の比べを済ませてから止める。
 // 成功の返事が来た変数の名前は、途中で失敗しても残るよう、返り値でなく引数の sent に足していく。
@@ -364,17 +358,17 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
     // 直すかどうかの判定が配列を外している:
     // https://github.com/vercel/vercel/blob/155eacfa16840e68ae54bc50ee72fc8e16733857/packages/cli/src/util/client.ts の isJSONObject）。
     // 途中の 1 件で止まっても、書けた物は次の実行で「入っている」と判断され、残りだけを書く
-    for (const { want: w, update } of items) {
+    for (const { want: w, updateId } of items) {
       let apiPath: string;
       let body: Record<string, unknown>;
       let method: 'POST' | 'PATCH';
-      if (update) {
+      if (updateId !== undefined) {
         // 書き換える。type と visibility は送らない。書き換える行はすでに Config（planEnvs の判断）で、種類を変えないため。
         // 書き換えの API の本文の項目に visibility は無い（type はある）ので、送っても効くとは限らない。
         // 本文は key・target・type・value など（https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH /v9/projects/{idOrName}/env/{id}。
         // 2026-11-29 に、文書の OpenAPI で確かめた）。名前（key）は変えないので送らない。
         // 書き換えで種類が変わってしまっても、読み戻しの判断が止める（デモに書く物があるときは、デモが先に試験になるので、本番には書かない）
-        const path = envEditPath(project, update.id);
+        const path = envEditPath(project, updateId);
         if (!path.ok) die(path.reason);
         apiPath = path.path;
         body = { value: w.value, target: w.target };
@@ -398,7 +392,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
         extra: ['-X', method, '--input', fileName],
         cwd: dir,
       });
-      const failures = update ? editFailures(result) : createFailures(result);
+      const failures = updateId !== undefined ? editFailures(result) : createFailures(result);
       if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
       sent.push(w.key);
     }
@@ -424,7 +418,7 @@ function post(ctx: Ctx, scope: string, project: string, items: readonly WriteIte
 // 値は含めない（buildRecord）。変数の ID とプロジェクトの ID は環境固有の識別子なので、フォルダは .gitignore で外してある
 const recordPath = (ctx: Ctx, p: Pick<Destination, 'role'>) => join(ctx.deps.recordDir, `${p.role}.json`);
 
-function saveRecord(ctx: Ctx, p: Checked): void {
+function saveRecord(ctx: Ctx, p: Resolved & { before: ExistingEnv[] }): void {
   try {
     mkdirSync(ctx.deps.recordDir, { recursive: true });
     const path = recordPath(ctx, p);
@@ -433,7 +427,7 @@ function saveRecord(ctx: Ctx, p: Checked): void {
     writeFileSync(tmp, buildRecord(p.id, p.label, p.before), { mode: 0o600 });
     renameSync(tmp, path);
   } catch (e) {
-    die(`${p.label}の、書き込む前の記録を保存できませんでした${kindOf((e as { code?: unknown } | null)?.code)}。記録が無いと、書き込みの後に確かめられなかったときに比べられないので、何も書かずに止めます。`);
+    die(`${p.label}の、書き込む前の記録を保存できませんでした${kindOf(e)}。記録が無いと、書き込みの後に確かめられなかったときに比べられないので、何も書かずに止めます。`);
   }
 }
 
@@ -462,7 +456,7 @@ function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKey
   try {
     text = readFileSync(path, 'utf8');
   } catch (e) {
-    return die(`${p.label}の、書き込む前の記録を開けませんでした${kindOf((e as { code?: unknown } | null)?.code)}。`, keep);
+    return die(`${p.label}の、書き込む前の記録を開けませんでした${kindOf(e)}。`, keep);
   }
   const rec = parseRecord(text, p.id);
   if (!rec.ok) return die(`${p.label}: ${rec.reason}`, keep);
@@ -481,7 +475,7 @@ function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKey
 // 違っていたら、このプロジェクトには何も書かずに止まる。読み直した一覧は、書き込みの前後の比べの「前」として使う。
 // 比べるのは、判断（planEnvs）に加えて、入れる変数の行そのもの（ID・値・入れる先・更新時刻）。
 // 判断だけだと、別の人が、本番の入れる変数を、目標と別の値に変えても、同じ「値が違います」の判断になり、そのまま上書きするため。値は比べるだけで、出さない
-function recheck(ctx: Ctx, scope: string, p: Checked, written: readonly string[]): Checked {
+function recheck(ctx: Ctx, scope: string, p: Ready, written: readonly string[]): Ready {
   const fresh = attempt(() => readExisting(ctx, scope, p.id, p.wanted), '書く直前の読み直しの途中で、想定外のエラーが起きました');
   if (!fresh.ok) {
     // デモに書いた後に止まる所なので、デモは書いて確かめてあることも出す（読者が、どこまで進んだかを取り違えないため）
@@ -503,21 +497,11 @@ function recheck(ctx: Ctx, scope: string, p: Checked, written: readonly string[]
 
 // 1 つのプロジェクトに、書く → 読み戻して確かめる。確かめられなければ、die で止まる（戻れば、このプロジェクトは確かめ済み）。
 // rest は、このプロジェクトの後に書くはずだったプロジェクト。書き込みをしたかを返す（次のプロジェクトを読み直すかの判断に使う）
-function applyProject(ctx: Ctx, scope: string, p: Checked, rest: readonly string[]): boolean {
+function applyProject(ctx: Ctx, scope: string, p: Ready, rest: readonly string[]): boolean {
   const ownKeys = p.wanted.map((w) => w.key);
-  const writeKeys = new Set(p.plan.filter((d) => d.action !== 'keep').map((d) => d.key));
-  const items: WriteItem[] = p.wanted
-    .filter((w) => writeKeys.has(w.key))
-    .map((w) => {
-      const d = p.plan.find((x) => x.key === w.key);
-      // 止まる判断の変数があれば、main が、どのプロジェクトにも書く前に止めている。ここに来たら作りの誤り
-      if (d?.action === 'stop') die(`${p.label}: 書き換えられない形の変数があるのに、書き込みに進みました。作りの誤りなので、何も書かずに止めます。`);
-      if (d?.action !== 'update') return { want: w };
-      // 書き換える相手は、書き込む前に読んだ一覧に、同じ名前で載っていた物だけ。判断が作った物でも、ここで改めて確かめる。
-      // 別の名前の変数を書き換える道筋が、判断の誤りだけで開かないようにするため
-      if (!p.before.some((e) => e.id === d.id && e.key === w.key)) die(`${p.label}: 書き換える相手が、入れる変数と同じ名前の変数ではありません。作りの誤りなので、何も書かずに止めます。`);
-      return { want: w, update: { id: d.id } };
-    });
+  // 書く物の一覧は、判断の側（writeItems）が作る。止まる変数があれば、そもそも Ready にならない
+  const items = p.items;
+  const writeKeys = new Set(items.map((i) => i.want.key));
   // 書かなければ、読み戻して比べる前後が無い。全部そのままであることは、書く直前の判断で確かめてある
   if (items.length === 0) {
     ctx.deps.log(`${p.label}は、どれも決めたとおりに入っていたので、書かずに済ませました（書いていないので、読み戻しもしていません）。`);
@@ -666,12 +650,12 @@ function main(ctx: Ctx) {
     // 前回、書き込みの後に確かめられなかった記録が残っていれば、判断の前に、今の一覧と比べる
     checkRecord(ctx, p, list, ownKeys);
     const before = decryptOwn(ctx, ids.teamId, p.id, list, p.wanted);
-    return { ...p, before, plan: planEnvs(p.wanted, before) };
+    const plan = planEnvs(p.wanted, before);
+    return { ...p, before, plan, write: writeItems(p.wanted, plan) };
   });
-
   // 書き換えられない形の変数が 1 つでもあれば、どのプロジェクトにも何も書かずに止まる。
   // 一部のプロジェクトだけ書くと、デモは直って本番は直っていない、のような食い違いが残り、人が状態を把握しにくいため
-  const stopped = checked.flatMap((p) => p.plan.filter((d) => d.action === 'stop').map((d) => `${p.label}の ${d.key}`));
+  const stopped = checked.flatMap((p) => (p.write.ok ? [] : p.write.stopped.map((key) => `${p.label}の ${key}`)));
   // 止まる行があるときは、どの行も書かないので、そう分かる言い方で出す（report）
   checked.forEach((p) => report(ctx, p, args.apply ? 'apply' : 'check', stopped.length > 0));
   if (!args.apply) {
@@ -687,14 +671,16 @@ function main(ctx: Ctx) {
     );
   }
 
+  // 止まる行が無いので、全部のプロジェクトが書く物の一覧を持つ（持たない物は、上で止まっている）
+  const ready: Ready[] = checked.flatMap((p) => (p.write.ok ? [{ ...p, items: p.write.items }] : []));
   // プロジェクトごとに、書く → 読み戻す → 通ったら次へ。デモに書いて確かめられなければ、本番には書かない。
   // デモに書く物が無い回（デモが全部、決めたとおりに入っている）は、最初の書き込みが本番になり、本番の書き込みが、
   // デモの確かめを経ない。この回を止める作りにしないのは、止めると、デモが正しいままのとき、本番を直す手段が無くなるため（デモを壊してから直すことになる）。
   // 先に書いたプロジェクトがあるときは、次のプロジェクトを、処理の直前に読み直して確かめる（recheck）
   const written: string[] = [];
-  checked.forEach((first, i) => {
+  ready.forEach((first, i) => {
     const p = written.length > 0 ? recheck(ctx, ids.teamId, first, written) : first;
-    if (applyProject(ctx, ids.teamId, p, checked.slice(i + 1).map((q) => q.label))) written.push(p.label);
+    if (applyProject(ctx, ids.teamId, p, ready.slice(i + 1).map((q) => q.label))) written.push(p.label);
   });
   // 数は、入れた物と入れる先の定義から数える（書き写すと、定義を変えたときに、この行だけ古い数を出し続ける）
   const placeCount = DESTINATIONS.reduce((n, d) => n + d.environments.length, 0);

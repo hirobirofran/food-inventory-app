@@ -14,6 +14,10 @@ export function parseJson(text: string): { ok: true; value: unknown } | { ok: fa
   }
 }
 
+// 外のコマンドの返事が、項目を読めるオブジェクトか。null と配列は、項目を読もうとしても想定と違う形になるので外す。
+// 返事の形の確かめを、書き下さずにここ 1 か所にするため（書き下すと、配列を通す所と通さない所がばらばらになる）
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
 export type WantedEnv = { key: string; value: string; target: readonly string[] };
 
 export type ExistingEnv = {
@@ -54,6 +58,16 @@ export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): b
   return e.type === 'encrypted' && (e.visibility === undefined || e.visibility === 'config');
 }
 
+// 種類は、Vercel の画面の呼び方（Config か Secret）に合わせる。
+// 値を読み戻せる形（visibility が config、または項目が無い encrypted か plain）だけを Config と出す。
+// それ以外の古い形の secret や system まで Config と出すと、読めない行を読める行と取り違えさせるため。
+// 止める理由の文（rowProblem）と、行の表示の両方がこれを使う
+export function describeKind(e: Pick<ExistingEnv, 'type' | 'visibility'>): string {
+  if (e.type === 'sensitive' || e.type === 'secret' || e.visibility === 'secret') return 'Secret';
+  if (e.visibility === 'config' || (e.visibility === undefined && (e.type === 'encrypted' || e.type === 'plain'))) return 'Config';
+  return 'Config でも Secret でもない形';
+}
+
 // 書き換えてよいと言い切れない理由（値を見る前に決まる物）。無ければ、この行は、値を読んで比べる対象になる。
 // 復号して値を読むか（needsValue）と、判断（planEnvs）が同じ決まりを使うよう、1 か所にしてある。
 // 別々に書くと、判断では止める行まで、値を読みに行ってしまうため。理由に値は載らない（そのまま画面に出るため）。
@@ -61,8 +75,9 @@ export function isOwnConfigShape(e: Pick<ExistingEnv, 'type' | 'visibility'>): b
 // 入れる先が空の行も、どこに入っているか分からないので止める
 function rowProblem(want: WantedEnv, have: ExistingEnv): string | undefined {
   if (!isOwnConfigShape(have)) {
-    // plain の Config は、Vercel の画面では Config と表示される。「Config ではありません」と出すと、画面と食い違って見える
-    return have.type === 'plain' ? '種類が、このスクリプトが入れる形（encrypted の Config）と違います' : '種類が Config ではありません';
+    // 画面で Config と表示される行（plain の Config など）に「Config ではありません」と出すと、画面と食い違って見える。
+    // その見分けは、表示（describeKind）と同じ関数を使い、2 か所の決まりがずれないようにする
+    return describeKind(have) === 'Config' ? '種類が、このスクリプトが入れる形（encrypted の Config）と違います' : '種類が Config ではありません';
   }
   if (have.gitBranch) return 'ブランチの指定があります';
   if (have.customEnvironmentIds && have.customEnvironmentIds.length > 0) return 'カスタム環境が指定されています';
@@ -98,6 +113,25 @@ export function planEnvs(wanted: readonly WantedEnv[], existing: readonly Existi
     const what = [valueDiffers ? '値' : '', targetDiffers ? '入れる先' : ''].filter(Boolean).join('と');
     return { key: want.key, action: 'update', reason: `${what}が違います`, id: have.id };
   });
+}
+
+// 書く変数。update は、書き換える行の ID（無ければ、作る）
+export type WriteItem = { want: WantedEnv; updateId?: string };
+
+// 判断から、書く物の一覧を作る（keep は書かない）。stop が 1 つでもあれば、書く物は返さず、止まる変数の名前を返す。
+// 書き込む側に stop が届く道を、型でなくす変換を、ここ 1 か所にするため。
+// 書き換える相手の ID は、判断（planEnvs）が、同じ名前の行 1 件だけから決めた物をそのまま使う。
+// 書き込む側で、相手を探し直さない（探し直しと判断が食い違う道を作らないため）
+export function writeItems(wanted: readonly WantedEnv[], plan: readonly Decision[]): { ok: true; items: WriteItem[] } | { ok: false; stopped: string[] } {
+  const stopped = plan.filter((d) => d.action === 'stop').map((d) => d.key);
+  if (stopped.length > 0) return { ok: false, stopped };
+  const items = wanted.flatMap((want): WriteItem[] => {
+    const d = plan.find((x) => x.key === want.key);
+    if (d?.action === 'create') return [{ want }];
+    if (d?.action === 'update') return [{ want, updateId: d.id }];
+    return [];
+  });
+  return { ok: true, items };
 }
 
 // 入れる変数の行を、2 つの一覧の間で比べる。変わった変数の名前を返す（値は返さない）。
@@ -261,7 +295,7 @@ export function checkBorrowers(
 export function checkWifResourceUsable(text: string, what: string): Check {
   const unreadable = stop(`GCP の${what}の状態を読み解けません。確かめきれないので、何も書かずに止めます。`);
   const parsed = parseJson(text);
-  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) return unreadable;
+  if (!parsed.ok || !isRecord(parsed.value)) return unreadable;
   const { state, disabled } = parsed.value as { state?: unknown; disabled?: unknown };
   if (disabled !== undefined && typeof disabled !== 'boolean') return unreadable;
   if (state !== 'ACTIVE') return stop(`GCP の${what}が、有効な状態ではありません（削除の予約中などです）。`);
@@ -304,16 +338,16 @@ export const envEditPath = (project: string, id: string) => envRowPath('v9', pro
 // ID は前後の比べ（diffUntouched）で行を結び付ける鍵になる。空の ID や重複した ID があると、
 // 別々の行が同じ鍵になり、変化を見落としうる
 const bad = (what: string) => stop(`Vercel の変数の一覧に、想定と違う形の${what}があります。確かめきれないので止めます。`);
+// 読み手ごとに止める文が違うので、止める文を作る関数を受ける（既定は、一覧の文）
 const isStr = (v: unknown): v is string => typeof v === 'string';
 const isStrOrNone = (v: unknown) => v === undefined || v === null || isStr(v);
 const isStrArray = (v: unknown): v is string[] => Array.isArray(v) && v.every(isStr);
-export function parseEnvRows(rows: readonly unknown[], source: 'list' | 'record' = 'list'): Check<{ envs: ExistingEnv[] }> {
-  const fail = (what: string) => (source === 'list' ? bad(what) : stop(`書き込む前の記録に、想定と違う形の${what}があります。`));
+export function parseEnvRows(rows: readonly unknown[], fail: (what: string) => ReturnType<typeof stop> = bad): Check<{ envs: ExistingEnv[] }> {
   const seen = new Set<string>();
   const envs: ExistingEnv[] = [];
   for (const row of rows) {
-    if (typeof row !== 'object' || row === null || Array.isArray(row)) return fail('行');
-    const e = row as Record<string, unknown>;
+    if (!isRecord(row)) return fail('行');
+    const e = row;
     if (!isStr(e.id) || e.id === '' || seen.has(e.id)) return fail('ID');
     seen.add(e.id);
     if (!isStr(e.key) || !isStr(e.type)) return fail('名前か種類');
@@ -375,12 +409,11 @@ export function buildRecord(projectId: string, label: string, envs: readonly Exi
 export function parseRecord(text: string, projectId: string): Check<{ envs: ExistingEnv[] }> {
   const unreadable = (what: string) => stop(`書き込む前の記録を読めません（${what}）。`);
   const parsed = parseJson(text);
-  if (!parsed.ok || typeof parsed.value !== 'object' || parsed.value === null) return unreadable('JSON として読めない');
+  if (!parsed.ok || !isRecord(parsed.value)) return unreadable('JSON として読めない');
   const r = parsed.value as { version?: unknown; projectId?: unknown; envs?: unknown };
   if (r.version !== RECORD_VERSION || !Array.isArray(r.envs)) return unreadable('形が想定と違う');
   if (r.projectId !== projectId) return unreadable('別のプロジェクトの記録');
-  const rows = parseEnvRows(r.envs, 'record');
-  return rows.ok ? rows : unreadable(rows.reason);
+  return parseEnvRows(r.envs, (what) => unreadable(`想定と違う形の${what}がある`));
 }
 
 // 作成の API の 201 の返事は、failed（配列）が必須の物（返事の形は
@@ -391,7 +424,7 @@ export function parseRecord(text: string, projectId: string): Check<{ envs: Exis
 // 文書は、1 件で送ったときに 201 のまま failed に失敗が入るかを書いていない。1 件ずつ送っていても、その場合に備えて見る。
 // failed の各項目には値（error.value）も入るので、名前と理由のコードだけを返す
 export function createFailures(body: unknown): string[] {
-  if (typeof body !== 'object' || body === null || Array.isArray(body)) return ['（返事の形が想定と違います）'];
+  if (!isRecord(body)) return ['（返事の形が想定と違います）'];
   const b = body as { error?: unknown; failed?: unknown };
   if (b.error !== undefined) return ['（返事がエラーでした）'];
   if (!Array.isArray(b.failed)) return ['（返事の形が想定と違います）'];
@@ -407,7 +440,7 @@ export function createFailures(body: unknown): string[] {
 // 成功の返事の形が文書で決まりきっていないので、成功の形は決めつけず、失敗と分かる形（error の項目）だけを失敗にする。
 // 書けたかどうかは、書き込みの後の読み戻しで確かめる（デモに書いたときは、それが通らなければ止まり、本番には書かない）
 export function editFailures(body: unknown): string[] {
-  if (typeof body === 'object' && body !== null && !Array.isArray(body) && (body as { error?: unknown }).error !== undefined) return ['（返事がエラーでした）'];
+  if (isRecord(body) && body.error !== undefined) return ['（返事がエラーでした）'];
   return [];
 }
 

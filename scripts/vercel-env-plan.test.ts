@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { diffUntouched, planEnvs, type ExistingEnv, type WantedEnv } from './vercel-env-plan';
+import {
+  createFailures,
+  diffUntouched,
+  parseArgs,
+  pickErrorLine,
+  planEnvs,
+  readEnvList,
+  type ExistingEnv,
+  type WantedEnv,
+} from './vercel-env-plan';
 
 // テストの値は、ひと目で作り物と分かる物にする（実在の識別子を書かない）
 const wanted: WantedEnv[] = [
@@ -63,6 +72,11 @@ describe('planEnvs', () => {
     expect(plan[0].action).toBe('conflict');
   });
 
+  it('カスタム環境が空の配列なら、そのままにする', () => {
+    const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A', customEnvironmentIds: [] })]);
+    expect(plan[0].action).toBe('keep');
+  });
+
   it('同じ名前が 2 件以上あれば、食い違いにする', () => {
     const plan = planEnvs([wanted[0]], [existing({ key: 'FAKE_A' }), existing({ key: 'FAKE_A', id: 'other-id' })]);
     expect(plan[0].action).toBe('conflict');
@@ -105,5 +119,110 @@ describe('diffUntouched', () => {
   it('入れる名前の変数の変化は、見ない', () => {
     const after = [before[0], existing({ key: 'FAKE_A', updatedAt: 9 })];
     expect(diffUntouched(before, after, ['FAKE_A'])).toEqual([]);
+  });
+});
+
+describe('diffUntouched の比べる項目', () => {
+  const before = [existing({ key: 'UNRELATED' })];
+
+  // 更新時刻が変わらなくても、ほかの項目が変わっていれば差にする
+  const changes: [string, Partial<ExistingEnv>][] = [
+    ['入れる先', { target: ['production', 'preview'] }],
+    ['type', { type: 'sensitive' }],
+    ['visibility', { visibility: 'secret' }],
+    ['ブランチ', { gitBranch: 'some-branch' }],
+    ['カスタム環境', { customEnvironmentIds: ['env-x'] }],
+  ];
+
+  it.each(changes)('%s だけが変わっても、差として返す', (_name, over) => {
+    const after = [existing({ key: 'UNRELATED', ...over })];
+    expect(diffUntouched(before, after, [])).toEqual(['UNRELATED']);
+  });
+
+  it('カスタム環境が、項目なしと空の配列の違いだけなら、差にしない', () => {
+    const after = [existing({ key: 'UNRELATED', customEnvironmentIds: [] })];
+    expect(diffUntouched(before, after, [])).toEqual([]);
+  });
+});
+
+describe('parseArgs', () => {
+  it('引数が無ければ、確かめるだけ', () => {
+    expect(parseArgs([])).toEqual({ ok: true, apply: false });
+  });
+
+  it('--apply だけなら、書き込む', () => {
+    expect(parseArgs(['--apply'])).toEqual({ ok: true, apply: true });
+  });
+
+  it.each([[['--aply']], [['--check']], [['--apply', '--apply']], [['--apply', 'extra']], [['apply']]])(
+    '%j は受け付けない',
+    (args) => {
+      expect(parseArgs(args)).toEqual({ ok: false });
+    },
+  );
+});
+
+describe('readEnvList', () => {
+  const raw = { id: 'id-1', key: 'FAKE_A', type: 'encrypted', visibility: 'config', target: ['production'], updatedAt: 1, value: 'cipher' };
+
+  it('envs をそろえて返し、一覧の value は写さない', () => {
+    const r = readEnvList({ envs: [raw] });
+    expect(r).toEqual({ ok: true, envs: [{ ...existing({ key: 'FAKE_A', id: 'id-1' }), value: undefined }] });
+  });
+
+  it('target が文字列なら、配列にそろえる', () => {
+    const r = readEnvList({ envs: [{ ...raw, target: 'production' }] });
+    expect(r.ok && r.envs[0].target).toEqual(['production']);
+  });
+
+  it('次のページが無いことが分かれば、読める', () => {
+    expect(readEnvList({ envs: [raw], pagination: { count: 1, next: null, prev: null } }).ok).toBe(true);
+  });
+
+  it('次のページがあれば、止める', () => {
+    expect(readEnvList({ envs: [raw], pagination: { count: 1, next: 123, prev: null } }).ok).toBe(false);
+  });
+
+  it('読めない Production の変数があれば、止める', () => {
+    expect(readEnvList({ envs: [raw], hiddenProductionEnvCount: 1 }).ok).toBe(false);
+  });
+
+  it('envs が無ければ、止める', () => {
+    expect(readEnvList({ key: 'FAKE_A' }).ok).toBe(false);
+    expect(readEnvList(null).ok).toBe(false);
+  });
+});
+
+describe('createFailures', () => {
+  it('failed が空なら、失敗は無い', () => {
+    expect(createFailures({ created: [], failed: [] })).toEqual([]);
+  });
+
+  it('failed の名前とコードだけを返し、値は返さない', () => {
+    const r = createFailures({ failed: [{ error: { code: 'FAKE_CODE', message: 'm', key: 'FAKE_A', value: 'secret-fake-value' } }] });
+    expect(r).toEqual(['FAKE_A（FAKE_CODE）']);
+    expect(JSON.stringify(r)).not.toContain('secret-fake-value');
+  });
+
+  it('key が無ければ envVarKey を使う', () => {
+    expect(createFailures({ failed: [{ error: { code: 'C', message: 'm', envVarKey: 'FAKE_B' } }] })).toEqual(['FAKE_B（C）']);
+  });
+
+  it('返事が error なら、失敗にする', () => {
+    expect(createFailures({ error: { code: 'C', message: 'm' } })).toHaveLength(1);
+  });
+});
+
+describe('pickErrorLine', () => {
+  it('< で始まる行を除き、Error の行を選ぶ', () => {
+    expect(pickErrorLine('<hint v="1" />\r\nError: Not found. (404)\n')).toBe('Error: Not found. (404)');
+  });
+
+  it('Error の行が無ければ、最初の空でない行を選ぶ', () => {
+    expect(pickErrorLine('\n  something failed\nmore\n')).toBe('something failed');
+  });
+
+  it('何も無ければ、空にする', () => {
+    expect(pickErrorLine('')).toBe('');
   });
 });

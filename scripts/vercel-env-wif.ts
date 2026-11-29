@@ -2,11 +2,21 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { diffUntouched, planEnvs, type Decision, type ExistingEnv, type WantedEnv } from './vercel-env-plan';
+import {
+  createFailures,
+  diffUntouched,
+  parseArgs,
+  pickErrorLine,
+  planEnvs,
+  readEnvList,
+  type Decision,
+  type ExistingEnv,
+  type WantedEnv,
+} from './vercel-env-plan';
 
 // Vercel のアプリが鍵なしで GCP の権限を借りる（WIF）ための 3 つの値を、2 つのプロジェクトに入れる。
 // 入れる先を人の手で選ぶと、入れ忘れや取り違えが起きる（#77）ので、先をここで決めて機械的に入れる。
-// 使い方は docs/SETUP.md の 9 章。--check を付けると、読み取りと判断だけを行い、書き込まない。
+// 使い方は docs/SETUP.md の 9 章。引数が無ければ、読み取りと判断だけを行い、書き込まない。書き込むのは --apply のときだけ。
 
 // プールとプロバイダの ID は Terraform（infra/terraform/vercel_wif.tf）が決める。
 // 実物とずれたまま入れないよう、書き込みの前に gcloud で存在を確かめる
@@ -23,13 +33,19 @@ const SAFE_ARG = /^[A-Za-z0-9._\-/:=?&@+()\\ ]+$/;
 
 type Project = { label: string; name: string; wantedTargets: readonly string[] };
 
+// 止めるときは、終了させずに投げる。process.exit は finally を動かさないので、
+// 一時ファイルを消す前に終わってしまうため。投げた物は main の外で受けて、表示してから終わる
+class Stop extends Error {
+  constructor(readonly lines: string[]) {
+    super(lines[0]);
+  }
+}
 function die(...lines: string[]): never {
-  for (const line of lines) console.error(line);
-  process.exit(1);
+  throw new Stop(lines);
 }
 
 // 識別子は、プロジェクト名やチームの slug のように画面に残したくない物なので、外のコマンドのエラーに混ざっても伏せる
-let secretsToHide: string[] = [];
+const secretsToHide: string[] = [];
 function redact(text: string): string {
   return secretsToHide.reduce((t, s) => (s ? t.split(s).join('***') : t), text);
 }
@@ -83,13 +99,13 @@ function loadIdentifiers() {
 
 function gcloudValue(args: string[], failure: string): string {
   const r = run('gcloud', args);
-  if (!r.ok) die(failure, redact(r.stderr.trim().split('\n')[0] ?? ''));
+  if (!r.ok) die(failure, redact(pickErrorLine(r.stderr)));
   return r.stdout.trim();
 }
 
 function vercelJson(slug: string, path: string, extra: string[] = []): unknown {
   const r = run('vercel', ['api', path, '--scope', slug, ...extra]);
-  if (!r.ok) die('Vercel の API の呼び出しに失敗しました。', redact(r.stderr.trim().split('\n')[0] ?? ''));
+  if (!r.ok) die('Vercel の API の呼び出しに失敗しました。', redact(pickErrorLine(r.stderr)));
   try {
     return JSON.parse(r.stdout);
   } catch {
@@ -97,34 +113,15 @@ function vercelJson(slug: string, path: string, extra: string[] = []): unknown {
   }
 }
 
-type RawEnv = Omit<ExistingEnv, 'value'>;
-
-function listEnvs(slug: string, project: string): RawEnv[] {
-  const body = vercelJson(slug, `/v10/projects/${project}/env`) as { envs?: RawEnv[]; hiddenProductionEnvCount?: number };
-  if (!Array.isArray(body.envs)) die('Vercel の変数の一覧の形が想定と違います。');
-  // 見えない変数があると、同じ名前が既にあるかを確かめきれない
-  if (body.hiddenProductionEnvCount) die('この権限では読めない Production の変数があります。確かめきれないので止めます。');
-  return body.envs;
-}
-
 // 一覧の value は、Config でも暗号文のまま。同じ名前の変数だけ、1 件ずつ復号して読む。
 // 全件を復号しないのは、今回の判断に要らない Secret 以外の値まで読み出さないため
 function readExisting(slug: string, project: string, ownKeys: readonly string[]): ExistingEnv[] {
-  return listEnvs(slug, project).map((e): ExistingEnv => {
-    // 一覧の value は暗号文で判断に使えないので、写さない
-    const rest: ExistingEnv = {
-      id: e.id,
-      key: e.key,
-      type: e.type,
-      visibility: e.visibility,
-      target: e.target,
-      gitBranch: e.gitBranch,
-      customEnvironmentIds: e.customEnvironmentIds,
-      updatedAt: e.updatedAt,
-    };
-    if (!ownKeys.includes(e.key) || e.type !== 'encrypted') return rest;
+  const list = readEnvList(vercelJson(slug, `/v10/projects/${project}/env`));
+  if (!list.ok) die(list.reason);
+  return list.envs.map((e): ExistingEnv => {
+    if (!ownKeys.includes(e.key) || e.type !== 'encrypted') return e;
     const one = vercelJson(slug, `/v1/projects/${project}/env/${e.id}`) as { value?: unknown };
-    return { ...rest, value: typeof one.value === 'string' ? one.value : undefined };
+    return { ...e, value: typeof one.value === 'string' ? one.value : undefined };
   });
 }
 
@@ -133,47 +130,69 @@ function describeTargets(targets: readonly string[]): string {
   return targets.map((t) => names[t] ?? t).join('・');
 }
 
-function report(project: Project, decisions: Decision[]) {
+// 行の意味を文書の表で引かなくても分かるよう、何をするのかを文で出す。
+// 読み戻しでは、作るはずの物が無いことを「作る」と出すと、まだ書いていないように読めるので、言い方を変える
+function report(project: Project, decisions: Decision[], phase: 'check' | 'apply' | 'readback') {
+  const createText = { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る', readback: '書いたのに入っていない' };
   for (const d of decisions) {
     const where = `${project.label}の ${describeTargets(project.wantedTargets)}`;
-    if (d.action === 'create') console.log(`[作る]     ${d.key}  → ${where}`);
-    else if (d.action === 'keep') console.log(`[そのまま] ${d.key}  → ${where}`);
-    else console.log(`[食い違い] ${d.key}  → ${where}：${d.reason}`);
+    if (d.action === 'create') console.log(`${d.key}（${where}）: ${createText[phase]}`);
+    else if (d.action === 'keep') console.log(`${d.key}（${where}）: 決めたとおりに入っている。何もしない`);
+    else console.log(`${d.key}（${where}）: 食い違いがある（${d.reason}）。直さずに止める`);
   }
 }
 
 function post(slug: string, project: string, wanted: WantedEnv[]) {
-  // 値を引数やログに残さないため、本文は自分だけが読める一時フォルダのファイルで渡し、終わったら必ず消す。
+  // 値を引数やログに残さないため、本文は一時フォルダのファイルで渡し、終わったら消す（途中で止まっても finally で消す）。
+  // mode で本人だけが読めるのは macOS と Linux。Windows では mode の読み取りの区別が効かず
+  // （https://nodejs.org/api/fs.html#file-modes）、読める人は一時フォルダ（ユーザーごとのフォルダ）の権限で決まる。
   // upsert は付けない。付けると、同じ物が既にあるとき失敗せずに上書きされてしまう
   const dir = mkdtempSync(join(tmpdir(), 'vercel-env-'));
   try {
     const file = join(dir, 'body.json');
-    writeFileSync(file, JSON.stringify(wanted.map((w) => ({ key: w.key, value: w.value, type: 'encrypted', target: w.target }))), {
-      mode: 0o600,
-    });
-    const body = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', file]) as { error?: unknown };
-    if (body && typeof body === 'object' && 'error' in body) die('Vercel への書き込みが、エラーで返されました。');
+    // type と visibility の両方を送る。文書が API で Config を作るときに両方の指定を求めており
+    // （https://vercel.com/docs/environment-variables/sensitive-environment-variables の
+    // 「For readable Config values, set "type": "encrypted" (or "plain") and "visibility": "config".」）、
+    // 省いたときにどちらになるかは書かれていない。Secret で入ると、後から Config に変えられない（同じ文書）。
+    // 作成の API のリファレンスの本文の項目には visibility が載っていないが、Vercel CLI も同じ API に visibility を送っている
+    // （https://github.com/vercel/vercel/blob/main/packages/cli/src/util/env/add-env-record.ts）。
+    // 断られても、黙って無視されて Secret で入っても、デモの書き込みか読み戻しで止まり、本番には書かない
+    const body = wanted.map((w) => ({ key: w.key, value: w.value, type: 'encrypted', visibility: 'config', target: w.target }));
+    writeFileSync(file, JSON.stringify(body), { mode: 0o600 });
+    const result = vercelJson(slug, `/v10/projects/${project}/env`, ['-X', 'POST', '--input', file]);
+    const failures = createFailures(result);
+    if (failures.length > 0) die('Vercel への書き込みで、次の変数が失敗しました。', ...failures.map((f) => `  ${f}`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 function main() {
-  const checkOnly = process.argv.includes('--check');
+  const args = parseArgs(process.argv.slice(2));
+  if (!args.ok) {
+    die(
+      '使い方: 引数なしで、確かめるだけ（書き込まない）。--apply を付けると書き込む。ほかの引数は受け付けない。',
+      'npm から動かすときは、npm run vercel:env-wif -- --apply のように -- を挟む（docs/SETUP.md の 9 章）。',
+    );
+  }
   const ids = loadIdentifiers();
-  secretsToHide = [ids.gcpProjectId, ids.slug, ids.prod, ids.demo];
+  secretsToHide.push(ids.gcpProjectId, ids.slug, ids.prod, ids.demo);
 
   requireTool('vercel', 'Vercel CLI を入れてください（docs/SETUP.md の 9 章）。');
   requireTool('gcloud', 'Google Cloud CLI を入れてください。');
   if (!run('vercel', ['whoami']).ok) die("Vercel にログインしていません。'vercel login' を実行してください。");
   const account = run('gcloud', ['auth', 'list', '--filter=status:ACTIVE', '--format=value(account)']);
   if (!account.ok || !account.stdout.trim()) die("gcloud にログインしていません。'gcloud auth login' を実行してください。");
+  // gcloud の権限のエラーには、アカウントのメールが出ることがあるので伏せる
+  secretsToHide.push(...account.stdout.split('\n').map((l) => l.trim()).filter(Boolean));
 
   // 番号は手で写すと間違えるので、GCP から取る
   const projectNumber = gcloudValue(
     ['projects', 'describe', ids.gcpProjectId, '--format=value(projectNumber)'],
     'GCP のプロジェクトの番号を取得できませんでした。',
   );
+  // 番号は、以降のエラーに出るリソースの完全な名前（projects/<番号>/...）に含まれうるので伏せる
+  secretsToHide.push(projectNumber);
   if (!/^[0-9]+$/.test(projectNumber)) die('GCP のプロジェクトの番号の形が想定と違います。');
 
   const poolState = gcloudValue(
@@ -193,49 +212,59 @@ function main() {
     ['GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID', PROVIDER_ID],
   ];
   const ownKeys = values.map(([k]) => k);
-  // 本番プロジェクトの Preview には入れない（Issue #87 の要件定義で決めた入れる先）
+  // 書く順番はデモが先。Vercel には変更せずに試す方法が無く、本物の書き込みが最初の試験になるので、
+  // 予想外の結果（入った種類や入れる先の形など）を、本番より先にデモで見て止めるため。
+  // 本番プロジェクトの Preview には入れない。本番用プレビューは動かさず、
+  // アプリの SA を借りられる相手にも入れていないため（docs/SETUP.md の 4 章「環境変数の適用範囲」と 7-5）
   const projects: Project[] = [
-    { label: '本番', name: ids.prod, wantedTargets: ['production'] },
     { label: 'デモ', name: ids.demo, wantedTargets: ['production', 'preview'] },
+    { label: '本番', name: ids.prod, wantedTargets: ['production'] },
   ];
   const wantedOf = (p: Project): WantedEnv[] => values.map(([key, value]) => ({ key, value, target: p.wantedTargets }));
 
   const before = projects.map((p) => readExisting(ids.slug, p.name, ownKeys));
   const plans = projects.map((p, i) => planEnvs(wantedOf(p), before[i]));
-  projects.forEach((p, i) => report(p, plans[i]));
+  projects.forEach((p, i) => report(p, plans[i], args.apply ? 'apply' : 'check'));
 
   // 片方だけ入った状態を作らないため、どこか 1 つでも食い違いがあれば、どちらにも書かずに止まる
   if (plans.some((pl) => pl.some((d) => d.action === 'conflict'))) {
     die('食い違いがあるため、何も書かずに止めました。Vercel の画面で、その変数を確かめてください（このスクリプトは直しません）。');
   }
-  if (checkOnly) {
-    console.log('--check のため、書き込みはしていません。');
+  if (!args.apply) {
+    console.log('確かめるだけで終わりました。書き込みはしていません。書き込むには --apply を付けて動かします。');
     return;
   }
 
+  // プロジェクトごとに、書く → 読み戻す → 通ったら次へ。デモで確かめられなければ、本番には書かない
   projects.forEach((p, i) => {
     const toCreate = wantedOf(p).filter((w) => plans[i].some((d) => d.key === w.key && d.action === 'create'));
     if (toCreate.length > 0) post(ids.slug, p.name, toCreate);
-  });
 
-  // 書いたつもりで入っていない・前からあった変数が変わった、を、書いた結果を読み戻して確かめる
-  let failed = false;
-  projects.forEach((p, i) => {
+    // 書いたつもりで入っていない・前からあった変数が変わった、を、書いた結果を読み戻して確かめる
     const after = readExisting(ids.slug, p.name, ownKeys);
     const decisions = planEnvs(wantedOf(p), after);
+    const problems: string[] = [];
     if (decisions.some((d) => d.action !== 'keep')) {
-      failed = true;
-      console.error('読み戻した結果が、入れたはずの状態と違います。');
-      report(p, decisions);
+      problems.push(`${p.label}で、読み戻した結果が、入れたはずの状態と違います。`);
+      report(p, decisions, 'readback');
     }
     const changed = diffUntouched(before[i], after, ownKeys);
     if (changed.length > 0) {
-      failed = true;
-      console.error(`${p.label}の前からあった変数が、書き込みの前後で変わっています：${changed.join(', ')}`);
+      problems.push(`${p.label}の前からあった変数が、書き込みの前後で変わっています：${changed.join(', ')}`);
     }
+    if (problems.length > 0) {
+      const rest = projects.slice(i + 1).map((q) => q.label);
+      die(...problems, rest.length > 0 ? `${rest.join('・')}には書かずに止めました。` : '読み戻しの確認に失敗しました。');
+    }
+    console.log(`${p.label}に入れ、読み戻して確かめました。`);
   });
-  if (failed) die('読み戻しの確認に失敗しました。');
-  console.log('読み戻して確かめました。3 つの変数が、3 か所に Config で入っています。');
+  console.log('3 つの変数が、3 か所に Config で入っています。');
 }
 
-main();
+try {
+  main();
+} catch (e) {
+  if (!(e instanceof Stop)) throw e;
+  for (const line of e.lines) console.error(line);
+  process.exitCode = 1;
+}

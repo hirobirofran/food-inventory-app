@@ -20,7 +20,10 @@ export type Decision =
 
 // 食い違いの理由には、値を載せない。理由はそのまま画面に出るため
 function conflictReason(want: WantedEnv, have: ExistingEnv): string | undefined {
-  // Config は type が encrypted。visibility は項目が無い物もあるので、secret などのときだけ弾く
+  // 文書は Config を「type が encrypted か plain で、visibility が config」とする
+  // （https://vercel.com/docs/environment-variables/sensitive-environment-variables）。
+  // このスクリプトが入れるのは encrypted の Config だけなので、plain の Config も、入れる形と違う物として止める。
+  // visibility は項目が無い物もある（一覧の API の文書の「Legacy rows omit this field」）ので、secret などのときだけ弾く
   if (have.type !== 'encrypted' || (have.visibility !== undefined && have.visibility !== 'config')) {
     return '種類が Config ではありません';
   }
@@ -53,11 +56,25 @@ export function diffUntouched(
   after: readonly ExistingEnv[],
   ownKeys: readonly string[],
 ): string[] {
+  // type だけでは Config と Secret を見分けきれない（visibility が本体）ので、visibility も比べる。
+  // ブランチとカスタム環境も、入れる先の一部なので比べる
   const snapshot = (list: readonly ExistingEnv[]) =>
     new Map(
       list
         .filter((e) => !ownKeys.includes(e.key))
-        .map((e) => [e.id, { key: e.key, snap: JSON.stringify([e.id, e.key, [...e.target].sort(), e.type, e.updatedAt]) }] as const),
+        .map((e) => {
+          const snap = JSON.stringify([
+            e.id,
+            e.key,
+            [...e.target].sort(),
+            e.type,
+            e.visibility ?? null,
+            e.gitBranch ?? null,
+            [...(e.customEnvironmentIds ?? [])].sort(),
+            e.updatedAt,
+          ]);
+          return [e.id, { key: e.key, snap }] as const;
+        }),
     );
   const b = snapshot(before);
   const a = snapshot(after);
@@ -69,4 +86,71 @@ export function diffUntouched(
     if (!b.has(id)) changed.add(v.key);
   }
   return [...changed];
+}
+
+// 既定を「確かめるだけ」にするのは、引数の打ち間違いや、npm run で -- を忘れた（npm が引数を渡さない）ときに、
+// 前の状態を記録する前に書き込んでしまわないため。知らない引数で止まるのも、同じ理由
+export function parseArgs(args: readonly string[]): { ok: true; apply: boolean } | { ok: false } {
+  if (args.length === 0) return { ok: true, apply: false };
+  if (args.length === 1 && args[0] === '--apply') return { ok: true, apply: true };
+  return { ok: false };
+}
+
+// 一覧の API の返事を、判断に使う形にそろえる。返事の形は
+// https://vercel.com/docs/rest-api/reference/endpoints/projects/retrieve-the-environment-variables-of-a-project-by-id-or-name
+export function readEnvList(body: unknown): { ok: true; envs: ExistingEnv[] } | { ok: false; reason: string } {
+  const b = (body ?? {}) as {
+    envs?: unknown;
+    hiddenProductionEnvCount?: unknown;
+    pagination?: { next?: unknown } | null;
+  };
+  if (!Array.isArray(b.envs)) return { ok: false, reason: 'Vercel の変数の一覧の形が想定と違います。' };
+  // 見えない変数があると、同じ名前が既にあるかを確かめきれない
+  if (b.hiddenProductionEnvCount) {
+    return { ok: false, reason: 'この権限では読めない Production の変数があります。確かめきれないので止めます。' };
+  }
+  // 次のページがあると、そこにある変数を見落とし、前後の比べが一部だけになる
+  if (b.pagination?.next !== undefined && b.pagination?.next !== null) {
+    return { ok: false, reason: 'Vercel の変数の一覧が 1 回の返事に収まっていません。確かめきれないので止めます。' };
+  }
+  const envs = (b.envs as Record<string, unknown>[]).map(
+    (e): ExistingEnv => ({
+      id: e.id as string,
+      key: e.key as string,
+      type: e.type as string,
+      visibility: e.visibility as string | undefined,
+      // 文書は target を「配列か、production などの文字列」とする。文字列のまま比べると 1 文字ずつに分かれるので、配列にそろえる
+      target: typeof e.target === 'string' ? [e.target] : ((e.target as string[] | undefined) ?? []),
+      gitBranch: e.gitBranch as string | undefined,
+      customEnvironmentIds: e.customEnvironmentIds as string[] | undefined,
+      updatedAt: e.updatedAt as number | undefined,
+      // 一覧の value は、Config でも暗号文で判断に使えないので、写さない
+    }),
+  );
+  return { ok: true, envs };
+}
+
+// 作成の API は、配列で送った一部が失敗しても 201 で返し、失敗を failed に入れる。返事の形は
+// https://vercel.com/docs/rest-api/reference/endpoints/projects/create-one-or-more-environment-variables
+// failed の各項目には値（error.value）も入るので、名前と理由のコードだけを返す
+export function createFailures(body: unknown): string[] {
+  const b = (body ?? {}) as { error?: unknown; failed?: unknown };
+  if (b.error !== undefined) return ['（返事がエラーでした）'];
+  if (!Array.isArray(b.failed)) return [];
+  return b.failed.map((f: { error?: { key?: unknown; envVarKey?: unknown; code?: unknown } }) => {
+    const key = f.error?.key ?? f.error?.envVarKey;
+    const code = f.error?.code;
+    return `${typeof key === 'string' ? key : '（名前が返っていません）'}${typeof code === 'string' ? `（${code}）` : ''}`;
+  });
+}
+
+// 外のコマンドの標準エラーから、理由が書かれた 1 行を選ぶ。
+// Claude Code の中で動かすと、Vercel CLI はエラーの前に < で始まる行（Claude Code 向けの案内）を出すため、それを除く
+export function pickErrorLine(stderr: string): string {
+  const lines = stderr
+    .replace(/\r/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '' && !l.startsWith('<'));
+  return lines.find((l) => /^error/i.test(l)) ?? lines[0] ?? '';
 }

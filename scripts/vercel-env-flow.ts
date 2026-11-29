@@ -8,6 +8,7 @@ import {
   checkWifResourceUsable,
   createFailures,
   DESTINATIONS,
+  diffOwnRows,
   diffUntouched,
   editFailures,
   envEditPath,
@@ -229,10 +230,12 @@ function decryptOwn(ctx: Ctx, scope: string, project: string, envs: readonly Exi
     });
     // 返事が JSON の null や数値でも、値を読もうとして落ちず、案内の文で止める（一覧の読み取りも、同じく形を確かめている）
     if (typeof one !== 'object' || one === null) die(`${e.key} の値を返す Vercel の API の返事の形が、想定と違います。`);
-    // 値が文字列で返らない返事（HTTP は成功でも decrypted が false で、value の項目が無い、など）は、値を読めなかった行として扱う。
-    // 判断が、値を読めない行は書き換えずに止める（planEnvs）ので、読めなかったのに「違う値」とみなして書くことは無い
-    const value = (one as { value?: unknown }).value;
-    return { ...e, value: typeof value === 'string' ? value : undefined };
+    // 読めた値として扱うのは、decrypted が true で、value が文字列のときだけ。
+    // decrypted が false の返事に value（暗号文など）が付いていても、平文と取り違えて「違う値」とみなし、書き換えないようにするため。
+    // 文書の 200 の schema で、decrypted は必須の真偽値（https://vercel.com/docs/rest-api/projects/retrieve-the-decrypted-value-of-an-environment-variable-of-a-project-by-id）。
+    // それ以外は、値を読めなかった行として扱う。判断が、値を読めない行は書き換えずに止める（planEnvs）
+    const { decrypted, value } = one as { decrypted?: unknown; value?: unknown };
+    return { ...e, value: decrypted === true && typeof value === 'string' ? value : undefined };
   });
 }
 
@@ -268,13 +271,21 @@ function describeRow(e: ExistingEnv): string {
 // 行の意味を文書の表で引かなくても分かるよう、何をするのかを文で出す。
 // 理由に値は載らない（planEnvs）。書き換える行と、止まる原因の行は、行ごとに、いまの入れる先・ブランチの指定・種類を出す。
 // 表示だけで、何が書き換わるか・なぜ止まるかを確かめられるようにするため。
-// 書き込みの前の確かめ（check と apply）の行。書き込みの後の行は、reportAfterWrite
-function report(ctx: Ctx, p: Checked, phase: 'check' | 'apply') {
-  const text = {
-    create: { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る' },
-    update: { check: '--apply を付けて動かすと、この行を書き換える', apply: 'この行を書き換える' },
-    stop: { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' },
-  };
+// 書き込みの前の確かめ（check と apply）の行。書き込みの後の行は、reportAfterWrite。
+// blocked は、どこかのプロジェクトに止まる行があるとき。その回は、どの行も書かないので、
+// 「作る」「書き換える」と出すと、書いたように読めるため、書かないと分かる言い方にする
+function report(ctx: Ctx, p: Checked, phase: 'check' | 'apply', blocked: boolean) {
+  const text = blocked
+    ? {
+        create: { check: 'まだ無い。止まる行があるので、--apply を付けても作らない', apply: 'まだ無い。止まる行があるので、作らない' },
+        update: { check: 'この行は、止まる行があるので、--apply を付けても書き換えない', apply: 'この行は、止まる行があるので、書き換えない' },
+        stop: { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' },
+      }
+    : {
+        create: { check: 'まだ無い。--apply を付けて動かすと作る', apply: 'まだ無い。作る' },
+        update: { check: '--apply を付けて動かすと、この行を書き換える', apply: 'この行を書き換える' },
+        stop: { check: '--apply を付けて動かしても、どこにも書かずに止まる', apply: 'どこにも書かずに止まる' },
+      };
   const where = `${p.label}の ${describeTargets(p.environments)}`;
   for (const d of p.plan) {
     if (d.action === 'create') ctx.deps.log(`${d.key}（${where}）: ${text.create[phase]}`);
@@ -459,12 +470,16 @@ function checkRecord(ctx: Ctx, p: Resolved, list: readonly ExistingEnv[], ownKey
 // 最初の判断は、先のプロジェクトへの書き込みが終わる前に作った物で、時間がたつと古くなる。
 // 特に、決めたとおりに入っていたプロジェクトは、その判断だけを根拠に書かずに済ませるので、
 // 読み直さないと、そのあいだに変数が消えても、成功と表示してしまう。
-// 違っていたら、このプロジェクトには何も書かずに止まる。読み直した一覧は、書き込みの前後の比べの「前」として使う
+// 違っていたら、このプロジェクトには何も書かずに止まる。読み直した一覧は、書き込みの前後の比べの「前」として使う。
+// 比べるのは、判断（planEnvs）に加えて、入れる変数の行そのもの（ID・値・入れる先・更新時刻）。
+// 判断だけだと、別の人が、本番の入れる変数を、目標と別の値に変えても、同じ「値が違います」の判断になり、そのまま上書きするため。値は比べるだけで、出さない
 function recheck(ctx: Ctx, scope: string, p: Checked, written: readonly string[]): Checked {
   const fresh = attempt(() => readExisting(ctx, scope, p.id, p.wanted), '書く直前の読み直しの途中で、想定外のエラーが起きました');
   if (!fresh.ok) return die(fresh.reason, `${p.label}の状態を、書く直前に読み直せませんでした。${p.label}には何も書いていません。`);
   const plan = planEnvs(p.wanted, fresh.value);
-  const differs = plan.filter((d, i) => JSON.stringify(d) !== JSON.stringify(p.plan[i])).map((d) => d.key);
+  const planDiffers = plan.filter((d, i) => JSON.stringify(d) !== JSON.stringify(p.plan[i])).map((d) => d.key);
+  const rowDiffers = diffOwnRows(p.before, fresh.value, p.wanted.map((w) => w.key));
+  const differs = [...new Set([...planDiffers, ...rowDiffers])];
   if (differs.length > 0) {
     return die(
       `${p.label}の変数の状態が、最初に読んだときから変わっています（変わった変数: ${differs.join(', ')}）。${p.label}には何も書かずに止めました。`,
@@ -641,11 +656,12 @@ function main(ctx: Ctx) {
     const before = decryptOwn(ctx, ids.teamId, p.id, list, p.wanted);
     return { ...p, before, plan: planEnvs(p.wanted, before) };
   });
-  checked.forEach((p) => report(ctx, p, args.apply ? 'apply' : 'check'));
 
   // 書き換えられない形の変数が 1 つでもあれば、どのプロジェクトにも何も書かずに止まる。
   // 一部のプロジェクトだけ書くと、デモは直って本番は直っていない、のような食い違いが残り、人が状態を把握しにくいため
   const stopped = checked.flatMap((p) => p.plan.filter((d) => d.action === 'stop').map((d) => `${p.label}の ${d.key}`));
+  // 止まる行があるときは、どの行も書かないので、そう分かる言い方で出す（report）
+  checked.forEach((p) => report(ctx, p, args.apply ? 'apply' : 'check', stopped.length > 0));
   if (!args.apply) {
     ctx.deps.log('確かめるだけで終わりました。書き込みはしていません。書き込むには --apply を付けて動かします。');
     if (stopped.length > 0) ctx.deps.log(`書き換えられない形の変数が ${stopped.length} 件あります。このままでは、--apply を付けても、何も書かずに止まります。`);

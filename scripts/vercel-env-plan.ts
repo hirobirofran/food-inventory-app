@@ -100,6 +100,23 @@ export function planEnvs(wanted: readonly WantedEnv[], existing: readonly Existi
   });
 }
 
+// 入れる変数の行を、2 つの一覧の間で比べる。変わった変数の名前を返す（値は返さない）。
+// 判断（planEnvs）の比べだけでは、行の ID・値・入れる先・更新時刻が変わっても、判断（update など）が同じなら見落とす。
+// 本番に書く直前に、別の人が入れる変数を目標と別の値に変えても、同じ「値が違います」と判断され、そのまま上書きするため。
+// 書き換えの API には、条件付きの更新（更新時刻が同じときだけ書く、など）の指定が無い
+// （https://vercel.com/docs/rest-api/projects/edit-an-environment-variable の PATCH の引数と本文に無い。2026-11-29 に OpenAPI で確かめた）。
+// なので、書く直前の読み直しで比べる。値の比べは、復号して読めた行だけ（読めない行は、どちらも値が無い）
+export function diffOwnRows(before: readonly ExistingEnv[], after: readonly ExistingEnv[], ownKeys: readonly string[]): string[] {
+  const snapshot = (list: readonly ExistingEnv[], key: string) =>
+    JSON.stringify(
+      list
+        .filter((e) => e.key === key)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((e) => [e.id, e.value ?? null, [...e.target].sort(), e.updatedAt ?? null]),
+    );
+  return ownKeys.filter((k) => snapshot(before, k) !== snapshot(after, k));
+}
+
 // 書き込みが、前からあった変数に触れていないことの確認用。
 // 書き込む行は ID や名前で指しているが、API の挙動が想定と違えば、ほかの変数が変わりうるので、結果で確かめる
 export function diffUntouched(

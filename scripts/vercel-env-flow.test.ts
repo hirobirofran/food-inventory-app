@@ -232,7 +232,7 @@ function harness(options: Options = {}, argv: string[] = [], envOver: Record<str
         if (posts > 0 && options.throwReadAfterWrite === 'decrypt') throw new TypeError('fake unexpected');
         if (posts > 0 && options.failReadAfterWrite === 'decrypt') return ng('Error: fake decrypt failure');
         if (options.decryptReply !== undefined) return ok(options.decryptReply);
-        return ok(JSON.stringify({ value: state[nameOf(d[1])].find((e) => e.id === d[2])?.value }));
+        return ok(JSON.stringify({ decrypted: true, value: state[nameOf(d[1])].find((e) => e.id === d[2])?.value }));
       }
     }
     if (cmd === 'gcloud' && args[0] === 'auth') return ok(options.accountList ?? 'fake@example.invalid\n');
@@ -409,6 +409,24 @@ describe('流れ: 違う中身で入っている変数を、その行だけ書�
     });
   }
 
+  it('止まる行があるとき: ほかの行を「作る」「書き換える」と出さない（どの行も書かないと分かる言い方にする）', () => {
+    const rows = withOwn(['production', 'preview']).map((e) =>
+      e.key === KEYS[0] ? { ...e, target: ['development'] } : e.key === KEYS[1] ? { ...e, value: 'different' } : e,
+    );
+    for (const argv of [['--apply'], []]) {
+      const r = harness({ projects: { [demo]: rows, [prod]: [other(1)] } }, argv);
+      expect(writeCalls(r)).toHaveLength(0);
+      const text = r.out.join('\n');
+      expect(text).toContain('止まる行があるので、');
+      expect(text).not.toContain('まだ無い。作る');
+      expect(text).not.toContain('この行を書き換える');
+      expect(text).not.toContain('動かすと作る');
+      expect(text).not.toContain('動かすと、この行を書き換える');
+      expect(r.out.filter((l) => l.startsWith(KEYS[2] + '（本番') && l.includes('作らない'))).toHaveLength(1);
+      expect(r.out.filter((l) => l.startsWith(KEYS[1] + '（デモ') && l.includes('書き換えない'))).toHaveLength(1);
+    }
+  });
+
   it('同じ名前が 2 件ある: 2 件とも決めたとおりの中身でも、どこにも書かずに止まる。2 件とも、行ごとに出す', () => {
     const base = withOwn(['production', 'preview']).filter((e) => e.key !== KEYS[0]);
     const dup = [...base, { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-1' }, { ...own(KEYS[0], ['production', 'preview']), id: 'id-dup-2' }];
@@ -425,6 +443,10 @@ describe('流れ: 違う中身で入っている変数を、その行だけ書�
   // 値を復号して読む API が、HTTP は成功（200）で、文字列の値を返さない場合。読めなかった行を「違う値」とみなして書いてはならない
   it.each([
     ['decrypted が false で、value の項目が無い', JSON.stringify({ decrypted: false })],
+    // 未復号のしるしが付いたまま、文字列（暗号文など）が返る。平文と取り違えると、違う値とみなして書き換えてしまう
+    ['decrypted が false で、value が文字列', JSON.stringify({ decrypted: false, value: 'ciphertext-like' })],
+    ['decrypted の項目が無く、value が文字列', JSON.stringify({ value: 'ciphertext-like' })],
+    ['decrypted が true で、value が文字列でない', JSON.stringify({ decrypted: true, value: 123 })],
     ['value が文字列でない', JSON.stringify({ value: 123 })],
   ])('復号の返事が成功で、%s: 書き込み（POST も PATCH も）が 0 回で、値を読めないと出して止まる', (_label, decryptReply) => {
     const r = harness({ projects: { [demo]: withOwn(['production', 'preview']), [prod]: [other(1)] }, decryptReply }, ['--apply']);
@@ -1022,6 +1044,39 @@ describe('流れ: 先に書いたプロジェクトがあるときは、次を�
     expect(r.exitCode).toBe(1);
     expect(postsTo(r, prod)).toHaveLength(0);
     expect(r.err.join('\n')).toContain('最初に読んだときから変わっています');
+  });
+
+  // 本番の 1 つが、決めた値と違う（判断は「書き換える」）。デモに書いているあいだに、別の人が、別の値に変えた場合。
+  // 判断（書き換える・値が違います）は最初と同じなので、行そのものを比べないと、そのまま上書きしてしまう
+  const prodWrongValue = () => ({ [demo]: [other(1)], [prod]: withOwn(['production']).map((e) => (e.key === KEYS[0] ? { ...e, value: 'first-diff' } : e)) });
+  it.each([
+    ['値が別の値に', (e: Stored) => ({ ...e, value: 'second-diff-value' })],
+    ['更新時刻だけが', (e: Stored) => ({ ...e, updatedAt: 99 })],
+    ['行が同じ名前の別の ID の行に', (e: Stored) => ({ ...e, id: 'id-replaced' })],
+  ] as [string, (e: Stored) => Stored][])('デモに書いているあいだに、本番の書き換える行で、%s変わった（判断は同じ）: 本番には何も書かずに止まり、値は出さない', (_n, change) => {
+    const r = harness(
+      {
+        projects: prodWrongValue(),
+        afterPost: (state, i) => {
+          if (i === 2) state[prod] = state[prod].map((e) => (e.key === KEYS[0] ? change(e) : e));
+        },
+      },
+      ['--apply'],
+    );
+    expect(r.exitCode).toBe(1);
+    expect(postsTo(r, prod)).toHaveLength(0);
+    expect(r.patched).toHaveLength(0);
+    const text = [...r.out, ...r.err].join('\n');
+    expect(text).toContain('最初に読んだときから変わっています');
+    expect(text).toContain(KEYS[0]);
+    expect(text).toContain('本番には何も書かずに止めました');
+    for (const v of ['first-diff', 'second-diff-value']) expect(text).not.toContain(v);
+  });
+
+  it('デモに書いているあいだに、本番の書き換える行は変わらなかった: 読み直しを通り、本番を書き換える', () => {
+    const r = harness({ projects: prodWrongValue() }, ['--apply']);
+    expect(r.exitCode).toBe(0);
+    expect(r.patched.map((c) => c.key)).toEqual([KEYS[0]]);
   });
 
   it('デモに書いているあいだに、本番は変わらなかった: 本番は読み直しの後、そのまま「書かずに済ませた」で成功で終わる', () => {

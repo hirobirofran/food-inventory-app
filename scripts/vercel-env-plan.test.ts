@@ -5,6 +5,7 @@ import {
   checkProjectsDiffer,
   checkWifResourceUsable,
   createFailures,
+  diffOwnRows,
   diffUntouched,
   editFailures,
   envEditPath,
@@ -177,6 +178,34 @@ describe('needsValue（値を復号して読む行か）', () => {
 });
 
 // 書き換えてよい形かの判断（planEnvs と needsValue）が使う。別に確かめる
+describe('diffOwnRows（入れる変数の行そのものの比べ）', () => {
+  const row = (over: Partial<ExistingEnv> = {}) => existing({ key: 'FAKE_A', id: 'id-a', value: 'v1', updatedAt: 10, ...over });
+  const keys = ['FAKE_A', 'FAKE_B'];
+
+  it('同じなら、差は無い（入れる先の並びが違うだけも同じ）', () => {
+    expect(diffOwnRows([row({ target: ['production', 'preview'] })], [row({ target: ['preview', 'production'] })], keys)).toEqual([]);
+  });
+
+  it.each([
+    ['値', { value: 'v2' }],
+    ['入れる先', { target: ['production', 'preview'] }],
+    ['更新時刻', { updatedAt: 11 }],
+    ['行の ID', { id: 'id-new' }],
+  ] as [string, Partial<ExistingEnv>][])('%s が変わっていたら、その変数の名前を返す（判断が同じでも）', (_n, over) => {
+    expect(diffOwnRows([row()], [row(over)], keys)).toEqual(['FAKE_A']);
+  });
+
+  it('行が増えた・消えたときも、差として返す', () => {
+    expect(diffOwnRows([row()], [row(), row({ id: 'id-2' })], keys)).toEqual(['FAKE_A']);
+    expect(diffOwnRows([row()], [], keys)).toEqual(['FAKE_A']);
+  });
+
+  it('入れる変数以外の行は、見ない。返すのは名前だけで、値は含まない', () => {
+    expect(diffOwnRows([existing({ key: 'FAKE_UNRELATED', value: 'x' })], [existing({ key: 'FAKE_UNRELATED', value: 'y' })], keys)).toEqual([]);
+    expect(JSON.stringify(diffOwnRows([row()], [row({ value: 'v-secret' })], keys))).not.toContain('v-');
+  });
+});
+
 describe('isOwnConfigShape', () => {
   it.each([
     ['encrypted の Config', { type: 'encrypted', visibility: 'config' }],

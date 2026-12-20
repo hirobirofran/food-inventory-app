@@ -21,7 +21,7 @@ date: 2026-10-24
 
 ## 関連
 
-- CLAUDE.md「引き継ぎ情報の置き場所（`handoff/`）」
+- CLAUDE.md「引き継ぎ情報の置き場所」
 - `docs/agents/domain.md`（ADR の運用。status と出典の書き方）、`docs/agents/issue-tracker.md`（ok が要る範囲）
 - `handoff/issues/i68/README.md`、`handoff/prs/pr67/README.md`（失敗を根拠付きで書いた実例）
 - Issue #71 / PR #72（ADR の導入）、Issue #75 / PR #76（この ADR）

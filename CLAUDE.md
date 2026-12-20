@@ -26,16 +26,30 @@
 - `docs/` とルートの `README.md` の本文を変えたら、フロントマターの `updated` をその日（日本時間）に書き換える（`docs/adr/0004-docs-frontmatter.md`）
 - コードのコメントには、なぜその処理なのかを書く（`docs/adr/0005-code-comments-explain-why.md`）
 - ドキュメント（コードコメント含む）に、コードにある定義値を極力書かない（`docs/adr/0006-no-code-values-in-docs.md`）
-- 各セッション終了時に `docs/TASKS.md` を更新し、引き継ぎ情報は `handoff/` に書く（下記）。`docs/KNOWLEDGE.md` へのログ的な追記はしない
+- 各セッション終了時に `docs/TASKS.md` を更新する。引き継ぎ情報は、このリポジトリに書かない（下記）。`docs/KNOWLEDGE.md` へのログ的な追記はしない
 
-### 引き継ぎ情報の置き場所（`handoff/`）
+### 公開の場所の方針（オーナー指定、2026-12-20）
 
-- `handoff/issues/i<Issue番号>/`: その Issue の作業を区切るときの詳細な引き継ぎ。`README.md` に現状・失敗（根拠付き）・再開手順、トピックごとに別ファイル。Issue コメントには要約を書き、詳細はここに置く
-- `handoff/prs/pr<PR番号>/`: Issue の無い PR（Dependabot の PR など）の作業の引き継ぎ。書き方は issues と同じ
-- `handoff/ideas/`: 未来にやりたいこと。1 件 1 ファイル、`README.md` が索引。着手したら GitHub Issue にしてフォルダから消す
+- このリポジトリは、成果物の置き場である。Issue と PR の本文とコメント、コード、コードのコメント、ドキュメントは、すべて成果物として扱う
+- 公開できる物だけを置く。公開できない物は置かない
+- 原則、人間（オーナー）の承認を得てから書き込む。コメントも同じ
+- 人間が理解できない成果物は、承認されない
+- 承認の前に書いてよい物は、次の 3 つ
+  - PR のブランチに入れる、コードとドキュメントの変更。オーナーがレビューしてマージすることを、承認とする
+    - ただし、新しいファイル、ADR、GLOSSARY は、先に本文の案を見せて ok を得てから作る（`docs/agents/issue-tracker.md`、`docs/agents/domain.md`）
+  - レビューのコメントと、その返事（PR の差分に付く指摘、レビューの観点への回答、それらへの返事）
+  - Codex を呼ぶコメント
+
+### 引き継ぎ情報の置き場所
+
+- 引き継ぎは、AI が次の AI のために書く作業メモである。中断したときの再開メモと、調べた記録を含む。成果物ではないので、このリポジトリのファイルにも、このリポジトリの Issue と PR（本文とコメント）にも書かない。オーナーの非公開リポジトリに書く
+- 置き場の名前は、このリポジトリのどこにも書かない（ファイル、コミットメッセージ、ブランチ名、Issue、PR、コメント）
+- 置き場は、オーナーの非公開リポジトリの一覧から探す。説明文か README に、このアプリの開発で AI が書くメモの置き場だと書いてある物が、置き場である。見つからなければ、オーナーに聞く
 - 書くのは「現状」「失敗（根拠付き）」「再開手順」。経緯の全文は書かない（git と GitHub に任せる）。秘密情報と環境固有の識別子は書かない
-- 置き場と更新の仕方（handoff は ok の後に main 直、ADR は Issue と PR）、失敗の書き方は `docs/adr/0002-record-locations-and-updates.md`
-- 作業を再開するときは、まず対象 Issue の `handoff/issues/i<N>/README.md`（Issue の無い PR なら `handoff/prs/pr<N>/README.md`）を読む
+- 作業を再開するときは、まず非公開の置き場の中で、いま取り組む Issue の番号（Issue の無い PR なら PR の番号）の引き継ぎを探して読む
+- `handoff/issues/` と `handoff/prs/` には、過去の引き継ぎが残っている。読んでよいが、もう足さない
+- `handoff/ideas/`: 未来にやりたいこと。1 件 1 ファイル、`README.md` が索引。着手したら GitHub Issue にしてフォルダから消す
+- 置き場と更新の仕方（`handoff/ideas/` は ok の後に main 直、ADR は Issue と PR）、失敗の書き方は `docs/adr/0009-handoff-in-private-repository.md`
 
 ### Claude Code の署名
 
@@ -64,11 +78,11 @@ Issue を起票してから PR を作る。Issue 本文の書式は `.github/ISS
 #### Issue の完了条件と閉じ方（オーナー指定、2026-10-15）
 
 - 完了条件は、「修正方法（HOWやWHERE）」ではなく「どういう状態にするか（GOALやSTATE）」で書く（`docs/adr/0007-completion-conditions-describe-state.md`）
-- 完了条件は、確かめられた時点で（マージ前でも可）、Claude Code が根拠（確認したコミット・方法・URL）を Issue のコメントに残してチェックを入れる。PR 側に書いた確認結果は、Issue のコメントからリンクする
+- 完了条件は、確かめられた時点で（マージ前でも可）、Claude Code が根拠（確認したコミット・方法・URL）をオーナーにチャットで見せる。ok をもらってから、Issue のコメントに残してチェックを入れる。PR 側に書いた確認結果は、Issue のコメントからリンクする
 - PR のマージ後、Claude Code が残りの完了条件を確かめる
-- 完了条件が全部チェックされたら、Claude Code が Issue を閉じる。チェックが入らない条件が残るなら、Claude Code が理由を Issue に書き、オーナーが判断する。PR の無い Issue も同じ
+- 完了条件が全部チェックされたら、Claude Code が Issue を閉じる。チェックが入らない条件が残るなら、Claude Code が理由をオーナーに見せ、ok の後に Issue に書く。どうするかは、オーナーが判断する。PR の無い Issue も同じ
 - PR のマージで Issue を自動クローズしない。`Closes` / `Fixes` / `Resolves` と Issue 番号の組み合わせを、PR 本文にもコミットメッセージにも書かない。GitHub の Development 欄で Issue を手動リンクしない（マージで閉じるため）。Issue の参照は `Issue: #番号` と書く
-- 確認した結果（レビューの観点への回答、動作確認など）は、その Issue か PR のコメントに残す。handoff/ やメモリだけに書かない
+- 確認した結果（完了条件を確かめた根拠、動作確認の結果）は、オーナーに見せて ok をもらってから、その Issue か PR のコメントに残す。Claude Code のメモリや、引き継ぎを書く非公開リポジトリにだけ書いて済ませない
 - `docs/TASKS.md` の「Issue 受け入れ条件のチェックルール」と食い違うときは、この「Issue の完了条件と閉じ方」を優先する（TASKS.md の整理は #55）
 
 ### PR 対応
@@ -108,8 +122,8 @@ PR 本文の書式は `.github/pull_request_template.md` に従う（`gh` で本
 | `docs/TASKS.md`         | タスク一覧・進捗・次にやること               |
 | `docs/KNOWLEDGE.md`     | 過去の気づき・ハマりポイント（日付ごとの記録） |
 | `docs/SETUP.md`         | 環境構築手順（Google Sheets・Gemini・Google ログイン等） |
-| `handoff/issues/i<N>/`  | Issue ごとの引き継ぎ（現状・失敗・再開手順）   |
-| `handoff/prs/pr<N>/`    | Issue の無い PR の引き継ぎ（同上）             |
+| `handoff/issues/i<N>/`  | 過去の引き継ぎ（Issue ごと）。もう足さない     |
+| `handoff/prs/pr<N>/`    | 過去の引き継ぎ（Issue の無い PR）。もう足さない |
 | `handoff/ideas/`        | 未来にやりたいこと（1 件 1 ファイル）         |
 | `docs/adr/`             | 決定の記録（ADR。1 件 1 ファイル、索引は README） |
 | `docs/agents/`          | エージェント向けの読み方・Issue の扱い・ラベル      |

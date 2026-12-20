@@ -1,7 +1,7 @@
 ---
 audience: このリポジトリの決まりや進め方が、なぜ今の形なのかを知りたい人と、新しく ADR を書く人。開発が Issue と PR で進むことは知っている。
 purpose: 一度決めたこととその理由をあとから探せるようにして、決まったことを知らずに覆したり、同じ議論をやり直したりしないため。
-updated: 2026-11-24
+updated: 2026-12-21
 ---
 
 # ADR（決定の記録）
@@ -11,7 +11,7 @@ updated: 2026-11-24
 | 番号 | 題名 | status |
 | --- | --- | --- |
 | 0001 | [依存パッケージの更新は、マイナー・パッチなら CI 通過でマージし、むやみに最新にしない](0001-dependency-update-policy.md) | accepted |
-| 0002 | [記録の置き場と更新の仕方: 引き継ぎは handoff/ に ok の後で main 直、決定は ADR に Issue と PR で](0002-record-locations-and-updates.md) | accepted |
+| 0002 | [記録の置き場と更新の仕方: 引き継ぎは handoff/ に ok の後で main 直、決定は ADR に Issue と PR で](0002-record-locations-and-updates.md)（引き継ぎの置き場は 2026-12-20 に変わった。ADR の冒頭の注記を参照） | accepted |
 | 0003 | [Issue は起票時の要求として扱い、着手時に要件を定義してから実装する](0003-define-requirements-before-implementing.md) | accepted |
 | 0004 | [人が読むために書いた文書には、audience・purpose・updated のフロントマターを付ける](0004-docs-frontmatter.md) | accepted |
 | 0005 | [コードのコメントには、なぜその処理なのかを書く](0005-code-comments-explain-why.md) | accepted |

@@ -37,7 +37,7 @@
 - 作業を再開するときは、まずその置き場で、対象の Issue（Issue の無い PR なら、その PR）の引き継ぎを読む
 - `handoff/issues/` と `handoff/prs/` は過去の引き継ぎである。もう足さない
 - `handoff/ideas/`: 未来にやりたいこと。1 件 1 ファイル、`README.md` が索引。着手したら GitHub Issue にしてフォルダから消す
-- `handoff/ideas/` の更新の仕方と、失敗の書き方は `docs/adr/0002-record-locations-and-updates.md` にある
+- 引き継ぎに書く失敗の書き方（決め 1）と、`handoff/ideas/` の更新の仕方（決め 2）は `docs/adr/0002-record-locations-and-updates.md` にある
 
 ### Claude Code の署名
 

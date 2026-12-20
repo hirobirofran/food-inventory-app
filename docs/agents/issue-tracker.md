@@ -25,7 +25,7 @@ CLAUDE.md の「Issue 対応」と「PR 対応」が優先する。特に:
 - 親子にする: `gh api --method POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>`（database id。`gh api repos/<owner>/<repo>/issues/<n> --jq .id` で取る）。gh 2.94 以上なら `gh issue create --parent <parent> ...` か `gh issue edit <parent> --add-sub-issue <child>` でもよい（`gh --version` で確かめる）。サブ Issue が使えないときは、子の本文の先頭に `Part of #<parent>`
 - コメント: `gh issue comment <number> --body-file <file>`
 - ラベル: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
-- 閉じる: `gh issue close <number> --comment "..."`（完了条件が全部チェックされた後）
+- 閉じる: `gh issue close <number> --comment "..."`（完了条件が全部チェックされた後。コメントは、案を見せて ok を得てから書く）
 
 リポジトリは `git remote -v` から分かる。clone の中で動かせば `gh` が自動で判定する。
 
